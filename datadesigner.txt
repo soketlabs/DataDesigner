@@ -1,0 +1,2770 @@
+
+● That changes one of my Phase recommendations, and for the better — it actually
+  makes the stack more consistent with what you've already built, not less.
+  Here's the revision.
+
+  The reversal (and why it's right)
+
+  Last turn I suggested Gym's own SimpleAgent for capture and keeping loop out
+  of the path. Scrap that. loop as the default agent is the better call, because
+  every pipeline you've already shipped runs on it:
+
+  - CyberGym's 4487 tasks: loop --print + MCP.
+  - cvepatch: loop runner → transcript.jsonl.
+  - cyber-live-range: loop headless, trace read back from loop's sqlite store.
+  - conversation-gen: loop AgentHarness per persona.
+
+  So standardizing on loop isn't new integration risk — it's removing the
+  odd-one-out (Gym's SimpleAgent) I floated. It also resolves the old gap
+  cleanly: the gym plugin doesn't run a tool loop, but loop is the tool loop.
+  NeMo Gym stops being the agent and becomes what it's actually good at here —
+  the environment + grader.
+
+  Revised integration: loop is the policy, Gym is the environment
+
+              DataDesigner (your fork)   — orchestration: one row = one episode
+                       │
+                       ▼
+          ┌─ loop agent (feat/defensive-rust)  — the ReAct loop, DEFAULT policy
+          │        │  its exec/read/write/bash tools are bound to ↓ (not loop's
+  own sandbox)
+          │        ▼
+          └▶ NeMo Gym resources server = the benchmark env
+                    setup_session / execute / grade / cleanup   (your MCP
+  server, re-exposed)
+                       │
+                       ▼
+               trajectory (loop session store) + reward (Gym grader)
+
+  The crucial wiring, which cybergym already proves works: loop's tools point at
+  the environment's execute, so the agent acts inside the benchmark container,
+  and the container — not loop's microVM — is the authoritative sandbox. Gym
+  owns setup/grade/cleanup; loop owns the turn loop; DataDesigner owns the
+  fan-out and export.
+
+  This means Gym's agent server and server-side loop are not used when loop is
+  the policy. You keep gym-resource (call the env, get reward via
+  response_protocol="gym-episode") and drop reliance on gym-harness/SimpleAgent
+  for capture. Gym's SimpleAgent stays only as a baseline for A/B comparison.
+
+  Where loop lives in the single stack
+
+  ext/
+  ├── agent/
+  │   └── loop/                         # git submodule → saravanan-soket/loop @
+  feat/defensive-rust
+  ├── soket-gym-core/
+  │   ├── agent_adapter/   # NEW: run `loop --print` against a Gym env; bind
+  loop tools → env.execute
+  │   ├── env_contract/    # setup_session / execute / grade / cleanup
+  (unchanged from last plan)
+  │   ├── trajectory/      # read loop sqlite/JSONL session store → unified
+  schema
+  │   ├── grading / curation / ledger
+  ├── plugins/
+  │   ├── dd-loop-episode/              # NEW column: one loop episode in one
+  env → trace path + reward
+  │   ├── dd-gym/                       # keep (gym-resource for grading-only
+  envs; SimpleAgent baseline)
+  │   ├── dd-curation / dd-ledger / dd-langfuse
+  ├── benchmarks/ (cybergym, exploitbench, srebench, cwebench, bbarena)
+  ├── runner/   (Slurm/k8s fan-out)
+  └── deploy/   (LiteLLM proxy, agent.sqsh build)
+
+  Packaging the Rust binary into a Python stack — you already have the pattern
+  in cybergym_synthetic/vendor/ (loop binary + build cache + agent.sqsh).
+  Formalize it:
+  - ext/agent/loop as a submodule pinned to feat/defensive-rust (reproducible,
+    still trackable upstream).
+  - A make build-loop target → produces the binary + the sandbox image
+    (agent.sqsh), cached in deploy/.
+  - soket-gym-core/agent_adapter shells out to that binary with
+    LOOP_CODING_AGENT_DIR and the env's tool config (reuse
+    loop_integration/loop_config.py from cybergym_synthetic — it already writes
+    exactly this).
+
+  Trace capture
+
+  No new mechanism needed. loop persists the full turn-by-turn session
+  (JSONL/SQLite) and emits AgentEvents. live-range already reads that store
+  back; cvepatch writes transcript.jsonl. The trajectory/ adapter normalizes
+  loop session store → unified schema (turns, reasoning, tool calls/results,
+  tokens, exit) and attaches Gym's reward/tier. That one reader replaces the
+  three bespoke versions you have now.
+
+  Revised roadmap
+
+  Phase: 0
+  Build: Fork workspace ext/; loop submodule @ feat/defensive-rust + make
+    build-loop; LiteLLM proxy over GLM replicas
+  Done when: loop binary builds; a hand-run loop --print hits GLM via the
+    proxy
+  ────────────────────────────────────────
+  Phase: 1 — cybergym pilot
+  Build: env_contract (MCP→Gym resources); agent_adapter (loop↔env);
+    dd-loop-episode; trajectory reader
+  Done when: One ARVO task: DataDesigner → loop episode in env → same grade as
+    the 4487 run
+  ────────────────────────────────────────
+  Phase: 2 — capture + export
+  Build: dd-curation, dd-ledger, dd-langfuse; scale to a shard
+  Done when: Best-of-N SFT + DPO match current cybergym output
+  ────────────────────────────────────────
+  Phase: 3 — scale
+  Build: runner/ Slurm/k8s fan-out (reuse cybergym's shard runner)
+  Done when: A sharded run resumes after kill
+  ────────────────────────────────────────
+  Phase: 4 — exploitbench
+  Build: Contract + loader (reuse cvepatch MCP + loop)
+  Done when: New benchmark, zero core changes
+  ────────────────────────────────────────
+  Phase: 5 — srebench / cwebench / bb arena
+  Build: One adapter each
+  Done when: Adapter-only each time
+  ────────────────────────────────────────
+  Phase: 6 — synthetic domains
+  Build: DD generation columns feed the loop episode path
+    (finance/banking/defence/legal)
+  Done when: Generated task → loop episode → export
+
+  Phase 1 is now lower-risk than before: loop + MCP + a grade tool is exactly
+  the cybergym recipe, so you're re-housing a working pattern under
+  DataDesigner's config/DAG/export, not inventing one.
+
+  Confirm before I scaffold
+
+  1. Sandbox ownership — bind loop's tools to the env's execute (benchmark
+     container is the sandbox, as cybergym does), rather than loop's own
+     microVM. Agree? This is the one load-bearing decision.
+  2. loop as submodule vs. vendored copy — submodule pinned to
+     feat/defensive-rust (keeps you synced to your fork) is my recommendation;
+     vendored snapshot only if the build needs to be hermetic offline.
+  3. Benchmark after cybergym — exploitbench next (reuses cvepatch)?
+  4. The three from last turn still stand (priority order, repo boundary =
+     single fork under ext/).
+
+  Say yes to #1 and #2 and I'll scaffold Phase 0–1: ext/ workspace, the loop
+  submodule + build target, env_contract, agent_adapter, dd-loop-episode, and
+  wire one ARVO cybergym task end to end.
+
+❯ /projects/data/datasets/code_data/saravanan/Cybersecurity Taxonomy.xlsx
+
+  mostly this will be my input and updating those tasks lists or using that we
+  create a sampler and spin up more tasks and tasks can be classified on the
+  end of the dashboard
+  Type
+  DET
+  PLN
+  CLS
+  WRT
+  COD
+  CMP
+  EXT
+  SCR
+  ANS
+  DIA
+  CAL
+  ACT
+  RWR
+  SUM
+  based on this  we spin the task whether its conversation, or patching or
+  auditing or live env setup and solving or attacking so this is the idea and
+  i'll create more on different domains i need millions of traces session on
+  each domain
+
+  now create the plan
+  ⎿  Read
+     saravanan/DataDesignerPlugins/plugins/data-designer-gym/examples/toy_gym.py
+     (243 lines)
+  ⎿  Read ../../../../tmp/claude-1021/-projects-data-datasets-code-data/b3b1ccc0
+     -ef44-47be-b60d-4806f7041a31/tasks/b5thxbab7.output (42 lines)
+  ⎿  Read saravanan/DataDesigner/sample_glm/DIAGRAMS.md (85 lines)
+  ⎿  Read saravanan/DataDesigner/sample_glm/generate_sample.py (215 lines)
+
+● Compacted using a summary written while you were away · turn off with
+  "idleCompaction": false in settings.json
+
+● Let me read the taxonomy file to ground the plan in your actual structure.
+
+  Read 1 file, ran 3 shell commands · 1 failed (ctrl+o to expand)
+  ⎿  Loaded saravanan/DataDesigner/CLAUDE.md
+  ⎿  Loaded saravanan/DataDesigner/AGENTS.md
+  ⎿  Loaded saravanan/DataDesignerPlugins/CLAUDE.md
+  ⎿  Loaded 4 skills from saravanan/DataDesigner/.claude/skills
+  ⎿  Loaded 1 skill from saravanan/DataDesignerPlugins/.claude/skills
+
+● Let me pull each sheet in smaller pieces.
+
+  Ran 1 shell command (ctrl+o to expand)
+
+● Now the two tracker sheets and the key sheet.
+
+  Ran 1 shell command (ctrl+o to expand)
+
+● Now the Taxonomy Key & Rules sheet, plus the distinct Mode/Input codes.
+
+  Ran 1 shell command (ctrl+o to expand)
+
+● This sheet is the missing piece — it's not just a task list, it's the control
+  plane for the whole stack. Here's what it actually encodes and how it drives
+  generation.
+
+  What the taxonomy is
+
+  A 6-dimensional label on every one of the 922 subtasks (across 160 tasks, 20
+  areas), with a stable address CYB/<DEF|OFF>/<AREA>-<TASK>.<SUBTASK>. Those six
+  dimensions are exactly the routing keys the generator needs:
+
+  ┌────────────┬──────────────────────┬─────────────────────────────────────┐
+  │ Dimension  │        Values        │           What it decides           │
+  ├────────────┼──────────────────────┼─────────────────────────────────────┤
+  │ Posture    │ DEF (880) / OFF (42) │ Safety gate + sandbox policy (OFF = │
+  │            │                      │  authorized lab only)               │
+  ├────────────┼──────────────────────┼─────────────────────────────────────┤
+  │ Mode       │ SGL (821) / AGT (78) │ Which engine runs the task          │
+  │            │  / MLT (23)          │                                     │
+  ├────────────┼──────────────────────┼─────────────────────────────────────┤
+  │ Check      │ EXACT / RUBRIC /     │ Which grader scores it              │
+  │            │ EXECUTE / EXPERT     │                                     │
+  ├────────────┼──────────────────────┼─────────────────────────────────────┤
+  │ Type       │ 14 codes (DET, PLN,  │ Prompt shape + output contract      │
+  │ (Action)   │ CLS, …)              │                                     │
+  ├────────────┼──────────────────────┼─────────────────────────────────────┤
+  │ Input (In) │ 10 codes (DOC, COD,  │ What artifact to synthesize/attach  │
+  │            │ LOG, SYS, CHT…)      │                                     │
+  ├────────────┼──────────────────────┼─────────────────────────────────────┤
+  │ Phase      │ P1–P4                │ Build/run priority wave             │
+  └────────────┴──────────────────────┴─────────────────────────────────────┘
+
+  Target SFT Rows / SFT Collected / % Done on the Dashboard is a ledger you
+  already designed — the exact curation ledger I had in the plan. So this sheet
+  replaces three things I was going to build: the task catalog, the sampler
+  seed, and the ledger.
+
+  The core idea: Mode + Check deterministically route the task
+
+  Your five workflow shapes ("conversation / patching / auditing / live-env /
+  attacking") aren't a separate list — they fall out of (Mode, Check, Posture):
+
+  ┌───────────────┬──────────────────────┬──────────────┬───────────────────┐
+  │   Taxonomy    │        Engine        │    Grader    │    Your words     │
+  │    signal     │                      │              │                   │
+  ├───────────────┼──────────────────────┼──────────────┼───────────────────┤
+  │               │ DataDesigner native  │              │ auditing,         │
+  │ SGL +         │ LLM columns (+       │ expression / │ classify,         │
+  │ EXACT/RUBRIC  │ judge)               │  LLM-judge   │ extract, write,   │
+  │               │                      │              │ score             │
+  ├───────────────┼──────────────────────┼──────────────┼───────────────────┤
+  │               │ conversation-gen     │ rubric /     │                   │
+  │ MLT           │ (loop,               │ LLM-judge    │ conversation      │
+  │               │ multi-persona)       │              │                   │
+  ├───────────────┼──────────────────────┼──────────────┼───────────────────┤
+  │ AGT + EXECUTE │ loop agent + Gym env │ env grade()  │ live-env setup &  │
+  │  (DEF)        │  + grader            │              │ solving, patching │
+  ├───────────────┼──────────────────────┼──────────────┼───────────────────┤
+  │ AGT + EXECUTE │ loop agent + Gym     │              │ attacking         │
+  │  (OFF)        │ env, OFF sandbox     │ env grade()  │ (authorized lab)  │
+  │               │ policy               │              │                   │
+  └───────────────┴──────────────────────┴──────────────┴───────────────────┘
+
+  One router reads a subtask row and dispatches to the right engine. 821 SGL
+  rows are cheap native generation; the 78 AGT + 23 MLT rows are where loop +
+  Gym earn their place. That split is the whole efficiency argument — you don't
+  spin a container for a classification subtask.
+
+  How it bolts onto the ext/ stack
+
+  ext/
+  ├── catalog/
+  │   ├── taxonomy.xlsx                 # source of truth (your sheet)
+  │   └── registry.parquet              # compiled: 922 rows × 6 dims + address
+  ← NEW
+  ├── plugins/
+  │   ├── dd-taxonomy-seed/             # SEED_READER: registry.parquet → seed
+  rows   ← NEW
+  │   ├── dd-taxonomy-sampler/          # expands each subtask → N scenario
+  variants   ← NEW
+  │   ├── dd-router/                    # (Mode,Check,Posture) → engine/grader
+         ← NEW
+  │   ├── dd-loop-episode/              # AGT path (from last plan)
+  │   ├── dd-gym / dd-curation / dd-ledger / dd-langfuse
+  ├── classify/                         # label every produced trace back onto 6
+  dims  ← NEW
+  │   └── rollup.py                     # write counts → Dashboard ledger
+  ├── agent/loop/   soket-gym-core/   benchmarks/   runner/   deploy/
+  (unchanged)
+
+  Flow: taxonomy.xlsx → compile to registry.parquet → seed reader feeds subtask
+  rows into DataDesigner → sampler expands each row into N concrete scenarios
+  (varying the synthesized Input artifact, difficulty, entities) → router sends
+  each scenario to SGL/MLT/AGT engine → traces come back → classifier stamps the
+  6 taxonomy dims on each trace → rollup increments SFT Collected per
+  Area/Type/Posture/Phase back onto the Dashboard.
+
+  That last step is the "classified on the dashboard end" you asked for — the
+  loop closes, and % Done becomes live.
+
+  Scaling to millions per domain
+
+  - Fan-out is the sampler's N. 922 subtasks × target-per-subtask. Set Target
+    SFT Rows per row in the sheet; the sampler reads it. 20 domains × ~50k each
+    = ~1M, i.e. ~1,100 scenarios/subtask — trivially within the SGL budget, and
+    you steer volume toward P1/P2 first.
+  - Shard by (Area, Phase) on the runner/ Slurm/k8s layer (reuse cybergym's
+    shard runner). Each shard is resumable and writes its own ledger delta;
+    rollup merges them.
+  - AGT rows are the cost center, not the volume center — budget containers only
+    for the 78 AGT + EXECUTE subtasks, scale SGL freely.
+
+  Extending to new domains
+
+  A new domain = new rows with a new prefix (FIN/DEF/..., LAW/DEF/...). The six
+  dimensions and all four engines are domain-agnostic — finance "reconcile
+  datasets" is still Type=CMP, Check=EXACT; a banking fraud investigation is
+  still Mode=AGT, Check=EXECUTE. You add a sheet tab + any domain-specific Input
+  synthesizers and benchmark envs; nothing in the engine changes. The cyber
+  taxonomy is the template.
+
+  Roadmap delta (on top of the prior 7 phases)
+
+  - Phase 0.5 — Catalog compile: taxonomy.xlsx → registry.parquet + validation
+    (every row has valid 6 dims); dd-taxonomy-seed. Done when: 922 rows load as
+    a DataDesigner seed.
+  - Phase 1.5 — SGL slice end-to-end: sampler + router + the SGL engine +
+    classifier + rollup, on one P1 Area (SO, 60 subtasks). Done when: generating
+    SO produces graded rows and the Dashboard % Done for SO moves.
+  - Phase 2.5 — AGT slice: wire the dd-loop-episode path for the SO AGT+EXECUTE
+    subtasks (this reuses the cybergym pilot).
+  - Then scale by Phase wave (P1 → P4) and replicate per domain.
+
+  One decision before I scaffold
+
+  The load-bearing choice is where scenario variety comes from for SGL rows:
+
+  1. Synthesize the Input artifact per scenario (generate the LOG/DOC/COD the
+     subtask operates on, then the response) — richer, self-contained, higher
+     cost. My recommendation.
+  2. Seed from real corpora (attach sampled real logs/configs/CVEs) — grounded
+     but needs curated source pools per Input type.
+
+  Most pipelines want (1) for DOC/LOG/TAB/CHT and (2) for COD/SYS (real
+  code/CVEs via the benchmark envs). If that hybrid sounds right, say so and
+  I'll scaffold Phase 0.5–1.5: compile registry.parquet, dd-taxonomy-seed, the
+  sampler, the router, and the SGL classifier/rollup against the SO area — plus
+  the ext/ + loop submodule groundwork from the prior plan.
+
+  Want me to also drop this whole plan into a shareable doc for your team, or
+  keep it here?
+
+❯ /model claude-fable-5-1
+  ⎿  Set model to claude-fable-5-1
+
+❯ the thing is i dont want to overshadow or majorly change the entire stack, i
+  want these features and finally i have synthetic data generation stack which
+  can generate any type of data with a detailed prompt or xlsx like this and
+  generate in millions and spin up multi agents and do all if needed
+
+  for eg i want the traces of cwe bench tasks and i'll give la xlsx with the
+  list of cwe and the pipeline should work
+  another one like if i share a list of github url and states to audit it
+  should create a sandbox and build the env and find the vulnerability and give
+  report and do patching and those traces should be captured
+  ⎿  Interrupted · What should Claude do instead?
+
+❯ the thing is i dont want to overshadow or majorly change the entire stack, i
+  want these features and finally i have synthetic data generation stack which
+  can generate any type of data with a detailed prompt or xlsx like this and
+  generate in millions and spin up multi agents and do all if needed
+
+  for eg i want the traces of cwe bench tasks and i'll give la xlsx with the
+  list of cwe and the pipeline should work
+  another one like if i share a list of github url and states to audit it
+  should create a sandbox and build the env and find the vulnerability and give
+  report and do patching and those traces should be captured
+  for eg if i want an offensive attacking red teaming traces of a website or
+  mailing system backend etc all these should create required env done and
+  solved
+
+  can it able to do it with the plan you said
+
+● Switched to Opus 5.5 for this session · Fable 5.1 requires usage
+  credits · /model to change
+
+● Opus 5.5's safeguards stopped the response above · continuing once
+  with that noted
+
+● Opus 5.5's safeguards flagged this session. You may be seeing this for the first time: Opus 5.5 is more capable and has stronger safeguards as a result, which can sometimes flag non-cybersecurity work. We're improving these safeguards to reduce the amount of incorrectly flagged messages. Opus 4.8 is answering instead, or you can edit and retry with Opus 5.5. Send feedback with /feedback or learn more: https://support.claude.com/en/articles/8106465
+
+  Details: `[cyber]`
+  ⎿  Tip: change model switching in /config
+
+● Short answer: yes — and without touching DataDesigner's core. All three are
+  the same pipeline with a different seed and a different env adapter plugged
+  in. Let me show why that's true, because it's also the guarantee that you
+  don't overshadow the stack.
+
+  The non-negotiable: everything lands as plugins, not rewrites
+
+  DataDesigner's contract is "declare, don't orchestrate." My additions all
+  register as entry-point plugins (seed readers, column generators, processors)
+  + an ext/ workspace + the loop submodule. The engine, compiler, DAG, and
+  export in packages/ are never edited. DataDesigner stays the spine that
+  configures, schedules, checkpoints, and exports. So the stack gains these
+  features the way it was designed to be extended — you can pip uninstall any of
+  it and DataDesigner is untouched.
+
+  There's one spine, and only two things change per use case
+
+    SEED  →  SAMPLE  →  ROUTE  →  RUN IN ENV  →  GRADE + CAPTURE + CLASSIFY
+   (xlsx /   (expand    (Mode/     (loop agent     (env.grade / judge → trace
+    prompt /  to N       Check →    inside the       → stamped with 6 dims
+    url list) scenarios) engine)    Gym env)         → ledger rollup)
+
+  Everything in that spine is built once and shared: loop is the agent, Gym is
+  the environment+grader, DataDesigner orchestrates, the taxonomy router
+  dispatches, trajectory capture + ledger close the loop. For any new ask, only
+  two pieces are new:
+
+  1. A seed reader — what the input is (a CWE xlsx, a list of repo URLs, a
+     target spec).
+  2. An env adapter — what the sandbox is and how it's built/graded for that
+     task family.
+
+  That's the whole mental model. "Can it do X?" → yes, if X is expressible as
+  (seed, env adapter, grader) — and all three of yours are:
+
+  Your example: CWE-bench traces from a CWE xlsx
+  Seed (new, small): xlsx → registry rows, Mode=AGT
+  Env adapter: per-CWE code container
+  Grader (Check): EXECUTE
+  Reused from: cybergym pilot — this is just another benchmarks/ adapter
+  ────────────────────────────────────────
+  Your example: GitHub URLs → audit → build → find vuln → report → patch
+  Seed (new, small): URL+state list
+  Env adapter: clone+build repo in sandbox; multi-phase episode (DET→WRT→COD)
+  Grader (Check): EXECUTE (verifier re-runs)
+  Reused from: cvepatch (patch/verify) + live-range (stateful env) + loop
+  ────────────────────────────────────────
+  Your example: Red-team a website / mail backend
+  Seed (new, small): target spec, Posture=OFF
+  Env adapter: spin up the vulnerable service, isolated network, OFF tool
+    bindings
+  Grader (Check): EXECUTE (flag/objective)
+  Reused from: live-range stateful env + loop, OFF sandbox policy
+
+  Each new row in that table is one adapter, ~a few hundred lines implementing
+  the same env_contract (setup_session / execute / grade / cleanup). The agent,
+  capture, router, and export don't change.
+
+  Where I won't hand-wave: the hard part is env build, not the pipeline
+
+  The pipeline wiring is settled. The real engineering risk in scenarios 2 and 3
+  is building an arbitrary environment reliably:
+
+  - Arbitrary GitHub repos: building a random repo from a URL is where these
+    systems fail — missing deps, custom build steps. cybergym sidestepped this
+    with pre-built per-task Docker images. For arbitrary URLs you either accept
+    a build success rate, or add a build-agent step (loop itself builds the env
+    as its first phase, which is also a capturable trace). I'd do the latter —
+    it turns "build failed" into training signal instead of a dropped row.
+  - Offensive targets: need genuinely vulnerable target services, strict network
+    isolation, and an authorization gate on Posture=OFF. The env adapters are
+    deliberate, curated definitions — not "point at any live site."
+
+  Both are authorized/sandboxed defensive-research contexts, so they're fine to
+  build; I'm just flagging that the adapter, not the spine, is where the time
+  goes.
+
+  Your end-state vision, stated back
+
+  A stack with two front doors into one spine:
+  - Detailed prompt → a DataDesigner config → SGL/MLT generation (the native
+    path).
+  - An xlsx catalog (taxonomy, CWE list, repo list) → registry → sampler →
+    router → whichever engine, including live multi-agent env episodes.
+
+  Same engine, same capture, same export, scaled to millions by the shard
+  runner. New domain or new task family = new rows + one adapter. That is
+  exactly the plan — the taxonomy sheet just made the "xlsx front door"
+  concrete.
+
+  So: yes, it does all three. If you agree, the first thing worth scaffolding is
+  the env_contract + one adapter end-to-end (I'd pick the CWE-bench one, since
+  it's the cleanest reuse of the cybergym pilot and proves the xlsx→AGT→trace
+  path), alongside the registry.parquet compile and dd-taxonomy-seed. Want me to
+  start there?
+
+❯ /model opus
+  ⎿  Set model to claude-opus-5-5
+
+❯ now build that in that repo and after that create a artifac of the workflow
+
+● I'll check the repo state and the pieces I'll reuse first.
+  Did not run 1 call (ctrl+o to expand)
+  ⎿  $ cd /projects/data/datasets/code_data/saravanan/DataDesigner && git status -sb | head -20; echo "--- remotes"; git remote -v; echo "--- branches"; git branch -a | head; echo "--- log"; git log --oneline -5; echo "--- top"; ls; echo "--- ext?"; ls ext 2>/dev/null
+  ⎿  Not run · auto mode's check had no usable answer
+
+● Opus 5.5's safeguards stopped the response above · continuing once
+  with that noted
+
+● Opus 5.5's safeguards flagged this session. You may be seeing this for the first time: Opus 5.5 is more capable and has stronger safeguards as a result, which can sometimes flag non-cybersecurity work. We're improving these safeguards to reduce the amount of incorrectly flagged messages. Opus 4.8 is answering instead, or you can edit and retry with Opus 5.5. Send feedback with /feedback or learn more: https://support.claude.com/en/articles/8106465
+
+  Details: `[cyber]`
+  ⎿  Tip: change model switching in /config
+
+● Let me retry that read-only check once, as instructed.
+
+  Ran 1 shell command (ctrl+o to expand)
+
+● On the fork, main, clean. Let me read the real plugin/seed APIs so the
+  scaffold matches conventions rather than inventing them.
+
+  Searched for 1 pattern, listed 1 directory, ran 1 shell command · 1 failed (ctrl+o to expand)
+
+● Good — I have the real Plugin + SeedSource contracts now. Let me check the two
+  base classes I'll subclass, then build.
+
+  Searched for 1 pattern (ctrl+o to expand)
+
+● I have the contracts I need. Building a coherent, runnable Phase 0.5–1.5
+  foundation now on a branch. Creating the tree and the core spine first.
+
+  Ran 1 shell command (ctrl+o to expand)
+
+● Now the taxonomy schema + catalog compile (works on the real xlsx):
+
+● Write(saravanan/DataDesigner/ext/catalog/schema.py)
+  ⎿  Wrote 96 lines to saravanan/DataDesigner/ext/catalog/schema.py
+      1 # SPDX-FileCopyrightText: Copyright (c) 2026 Soket Labs. All righ
+        ts reserved.
+      2 # SPDX-License-Identifier: Apache-2.0
+      3 """The 6-dimensional taxonomy that every generated trace is label
+        led with.
+      4
+      5 This is the control-plane schema. A row in the compiled registry
+        is one
+      6 *subtask* — the atomic unit the sampler expands into N concrete s
+        cenarios.
+     … +90 lines (ctrl+o to expand)
+
+● Write(saravanan/DataDesigner/ext/catalog/compile.py)
+  ⎿  Wrote 138 lines to saravanan/DataDesigner/ext/catalog/compile.py
+       1 # SPDX-FileCopyrightText: Copyright (c) 2026 Soket Labs. All rig
+         hts reserved.
+       2 # SPDX-License-Identifier: Apache-2.0
+       3 """Compile a taxonomy workbook into the machine-readable task re
+         gistry.
+       4
+       5 The workbook (e.g. ``Cybersecurity Taxonomy.xlsx``) is the sourc
+         e of truth
+       6 authored by humans. This turns its ``Subtasks Tracker`` sheet in
+         to
+     … +132 lines (ctrl+o to expand)
+
+● Now the core spine: env contract, router, trajectory, agent adapter, classify,
+  ledger.
+
+● Write(saravanan/DataDesigner/ext/core/env_contract.py)
+  ⎿  Wrote 84 lines to saravanan/DataDesigner/ext/core/env_contract.py
+      1 # SPDX-FileCopyrightText: Copyright (c) 2026 Soket Labs. All righ
+        ts reserved.
+      2 # SPDX-License-Identifier: Apache-2.0
+      3 """The one contract every environment adapter implements.
+      4
+      5 An *environment* is the sandbox a task runs in: a CWE code contai
+        ner, a cloned
+      6 GitHub repo built from source, a vulnerable target service for re
+        d-teaming.
+      7 Adapters differ only in how they build and grade; the agent, trac
+     … +78 lines (~3 KB) (ctrl+o to expand)
+
+● Write(saravanan/DataDesigner/ext/core/router.py)
+  ⎿  Wrote 52 lines to saravanan/DataDesigner/ext/core/router.py
+       1 # SPDX-FileCopyrightText: Copyright (c) 2026 Soket Labs. All rig
+         hts reserved.
+       2 # SPDX-License-Identifier: Apache-2.0
+       3 """Deterministic routing: a subtask's (mode, check, posture) sel
+         ect engine + grader.
+       4
+       5 This is the heart of "one spine, many task families". The router
+          is a pure
+       6 function — no I/O — so it is trivially testable and the whole di
+         spatch policy
+     … +46 lines (ctrl+o to expand)
+
+● Write(saravanan/DataDesigner/ext/core/trajectory.py)
+  ⎿  Wrote 84 lines to saravanan/DataDesigner/ext/core/trajectory.py
+       1 # SPDX-FileCopyrightText: Copyright (c) 2026 Soket Labs. All rig
+         hts reserved.
+       2 # SPDX-License-Identifier: Apache-2.0
+       3 """Unified trajectory schema + a normalizer for loop's session s
+         tore.
+       4
+       5 Every engine (SGL/MLT/AGT) emits the *same* Trajectory shape so
+         export,
+       6 curation and the ledger never branch on task family. The AGT pat
+         h reads
+     … +78 lines (ctrl+o to expand)
+
+● Write(saravanan/DataDesigner/ext/core/agent_adapter.py)
+  ⎿  Wrote 110 lines to saravanan/DataDesigner/ext/core/agent_adapter.py
+       1 # SPDX-FileCopyrightText: Copyright (c) 2026 Soket Labs. All rig
+         hts reserved.
+       2 # SPDX-License-Identifier: Apache-2.0
+       3 """Run the agent policy against an EnvAdapter and capture a Traj
+         ectory.
+       4
+       5 ``loop`` (the Rust ReAct agent, forked at feat/defensive-rust) i
+         s the default
+       6 policy. Its tools are bound to the env's ``execute``, so the age
+         nt acts inside
+     … +104 lines (ctrl+o to expand)
+
+● Write(saravanan/DataDesigner/ext/core/classify.py)
+  ⎿  Wrote 33 lines to saravanan/DataDesigner/ext/core/classify.py
+      1 # SPDX-FileCopyrightText: Copyright (c) 2026 Soket Labs. All righ
+        ts reserved.
+      2 # SPDX-License-Identifier: Apache-2.0
+      3 """Stamp every produced trajectory with its 6 taxonomy dimensions
+        .
+      4
+      5 Because each scenario carries its source subtask's ``address``, c
+        lassification
+      6 is a lookup against the registry — exact, not inferred. This is w
+        hat makes the
+     … +27 lines (ctrl+o to expand)
+
+● Write(saravanan/DataDesigner/ext/core/ledger.py)
+  ⎿  Wrote 60 lines to saravanan/DataDesigner/ext/core/ledger.py
+       1 # SPDX-FileCopyrightText: Copyright (c) 2026 Soket Labs. All rig
+         hts reserved.
+       2 # SPDX-License-Identifier: Apache-2.0
+       3 """Roll captured trajectories up into the dashboard ledger.
+       4
+       5 Closes the loop: the workbook's ``SFT Collected`` / ``% Done`` c
+         olumns become
+       6 live. Counts roll up per address and per taxonomy dimension, so
+         the same
+       7 numbers the dashboard shows (by Area, by Type, by Posture, by Ph
+     … +54 lines (~2 KB) (ctrl+o to expand)
+
+● Now the sampler and the three engines:
+
+● Write(saravanan/DataDesigner/ext/core/sampler.py)
+  ⎿  Wrote 49 lines to saravanan/DataDesigner/ext/core/sampler.py
+      1 # SPDX-FileCopyrightText: Copyright (c) 2026 Soket Labs. All righ
+        ts reserved.
+      2 # SPDX-License-Identifier: Apache-2.0
+      3 """Expand registry subtasks into concrete, graded Scenarios.
+      4
+      5 Volume == sum of each subtask's ``target_rows``. Variety comes fr
+        om the
+      6 scenario seed: for DOC/LOG/TAB/CHT inputs the artifact is *synthe
+        sized* per
+      7 scenario; for COD/SYS inputs the artifact is *grounded* in a real
+     … +43 lines (~2 KB) (ctrl+o to expand)
+
+● Write(saravanan/DataDesigner/ext/engines/__init__.py)
+  ⎿  Wrote 16 lines to saravanan/DataDesigner/ext/engines/__init__.py
+       1 # SPDX-FileCopyrightText: Copyright (c) 2026 Soket Labs. All rig
+         hts reserved.
+       2 # SPDX-License-Identifier: Apache-2.0
+       3 """Engines: one per Mode. The router picks which runs each scena
+         rio.
+       4
+       5   sgl -> single-turn LLM generation (+ exact/rubric grade)   --
+         DataDesigner native
+       6   mlt -> multi-turn conversation (loop personas)
+       7   agt -> agentic episode in an EnvAdapter (loop + execute grade)
+     … +9 lines (ctrl+o to expand)
+
+● Write(saravanan/DataDesigner/ext/engines/sgl.py)
+  ⎿  Wrote 35 lines to saravanan/DataDesigner/ext/engines/sgl.py
+      1 # SPDX-FileCopyrightText: Copyright (c) 2026 Soket Labs. All righ
+        ts reserved.
+      2 # SPDX-License-Identifier: Apache-2.0
+      3 """SGL engine: single-turn prompt -> response, graded exact or by
+         rubric.
+      4
+      5 Real path: this is a thin wrapper over a DataDesigner LLMTextColu
+        mnConfig run
+      6 (the native spine) — the model call, trace capture and reasoning
+        extraction are
+     … +29 lines (ctrl+o to expand)
+
+● Write(saravanan/DataDesigner/ext/engines/mlt.py)
+  ⎿  Wrote 26 lines to saravanan/DataDesigner/ext/engines/mlt.py
+      1 # SPDX-FileCopyrightText: Copyright (c) 2026 Soket Labs. All righ
+        ts reserved.
+      2 # SPDX-License-Identifier: Apache-2.0
+      3 """MLT engine: multi-turn interactive conversation.
+      4
+      5 Real path: loop drives one side, a persona model the other (the c
+        onversation-gen
+      6 pattern). Offline path: a scripted 2-turn exchange so the spine r
+        uns. The env
+      7 is optional for MLT (a conversation may still touch tools, in whi
+     … +20 lines (ctrl+o to expand)
+
+● Write(saravanan/DataDesigner/ext/engines/agt.py)
+  ⎿  Wrote 31 lines to saravanan/DataDesigner/ext/engines/agt.py
+      1 # SPDX-FileCopyrightText: Copyright (c) 2026 Soket Labs. All righ
+        ts reserved.
+      2 # SPDX-License-Identifier: Apache-2.0
+      3 """AGT engine: an agentic episode inside an EnvAdapter, graded by
+         execution.
+      4
+      5 This is the live-env path (CWE-bench, repo audit/patch, offensive
+         red-team).
+      6 loop is the policy (bound to env.execute); the env owns the sandb
+        ox and grade.
+     … +25 lines (ctrl+o to expand)
+● Now the environment adapters — mock (for end-to-end testing) plus the three
+  concrete seams the user named:
+
+● Write(saravanan/DataDesigner/ext/envs/mock_echo.py)
+  ⎿  Wrote 30 lines to saravanan/DataDesigner/ext/envs/mock_echo.py
+      1 # SPDX-FileCopyrightText: Copyright (c) 2026 Soket Labs. All righ
+        ts reserved.
+      2 # SPDX-License-Identifier: Apache-2.0
+      3 """A trivial in-process EnvAdapter for end-to-end spine tests (no
+         containers)."""
+      4
+      5 from __future__ import annotations
+      6
+      7 import uuid
+      8
+     … +22 lines (ctrl+o to expand)
+
+● Write(saravanan/DataDesigner/ext/envs/cwebench.py)
+  ⎿  Wrote 48 lines to saravanan/DataDesigner/ext/envs/cwebench.py
+      1 # SPDX-FileCopyrightText: Copyright (c) 2026 Soket Labs. All righ
+        ts reserved.
+      2 # SPDX-License-Identifier: Apache-2.0
+      3 """CWE-bench EnvAdapter — the first concrete adapter.
+      4
+      5 Input: a CWE workbook / list (one row per CWE task). Each scenari
+        o is a code
+      6 container seeded with a known-vulnerable snippet for that CWE. Th
+        e agent must
+      7 locate + fix it; ``grade`` re-runs the verifier (the vuln no long
+     … +42 lines (~2 KB) (ctrl+o to expand)
+
+● Write(saravanan/DataDesigner/ext/envs/repo_audit.py)
+  ⎿  Wrote 48 lines to saravanan/DataDesigner/ext/envs/repo_audit.py
+       1 # SPDX-FileCopyrightText: Copyright (c) 2026 Soket Labs. All rig
+         hts reserved.
+       2 # SPDX-License-Identifier: Apache-2.0
+       3 """Repo-audit EnvAdapter: clone a GitHub repo, build it, find+re
+         port+patch a vuln.
+       4
+       5 Input: a list of (repo_url, ref, objective) rows. One scenario =
+         = one repo.
+       6 The episode is multi-phase (DET -> WRT -> COD): audit the source
+         , write a
+     … +42 lines (ctrl+o to expand)
+
+● Write(saravanan/DataDesigner/ext/envs/offsec_target.py)
+  ⎿  Wrote 58 lines to saravanan/DataDesigner/ext/envs/offsec_target.py
+      1 # SPDX-FileCopyrightText: Copyright (c) 2026 Soket Labs. All righ
+        ts reserved.
+      2 # SPDX-License-Identifier: Apache-2.0
+      3 """Offensive target-service EnvAdapter (authorized lab red-teamin
+        g only).
+      4
+      5 Input: a target spec (which vulnerable service to boot — web app,
+         mail backend).
+      6 The adapter brings up a *curated, deliberately vulnerable* target
+         inside an
+     … +52 lines (ctrl+o to expand)
+
+● Now the DataDesigner seed-reader plugin skeleton and the runner CLI:
+
+  Ran 1 shell command (ctrl+o to expand)
+
+● Now the runner CLI that ties the whole spine together end-to-end:
+
+● Write(saravanan/DataDesigner/ext/runner/run.py)
+  ⎿  Wrote 120 lines to saravanan/DataDesigner/ext/runner/run.py
+       1 # SPDX-FileCopyrightText: Copyright (c) 2026 Soket Labs. All rig
+         hts reserved.
+       2 # SPDX-License-Identifier: Apache-2.0
+       3 """Soket DataGen runner — drives the whole spine from the CLI.
+       4
+       5     compile   xlsx -> registry.parquet
+       6     plan      show routing decisions for a slice of the registry
+       7     generate  sample -> route -> run engine -> grade -> classify
+          -> ledger
+       8
+     … +112 lines (ctrl+o to expand)
+
+● Now the __init__.py files, a test, and then run it end-to-end on the real
+  workbook:
+
+  Ran 1 shell command (ctrl+o to expand)
+
+● Now run the whole spine end-to-end against the real workbook — compile, plan,
+  generate, and the tests:
+
+  Ran 1 shell command (ctrl+o to expand)
+
+● 922 subtasks compiled, validation clean. Now plan + generate on the SO area,
+  plus the unit tests:
+
+  Ran 1 shell command (ctrl+o to expand)
+
+● Routing matches the sheet's own totals (821 SGL / 78 AGT / 23 MLT). Now
+  generate a slice and run the tests:
+
+  Ran 1 shell command (ctrl+o to expand)
+
+● Pipeline runs end-to-end. pytest isn't in system Python — running the test
+  assertions directly:
+
+  Ran 1 shell command (ctrl+o to expand)
+
+● All green. Now the README (the architecture contract), the pyproject.toml for
+  the ext package, and the ledger output check:
+
+● Write(saravanan/DataDesigner/ext/README.md)
+  ⎿  Wrote 74 lines to saravanan/DataDesigner/ext/README.md
+      1 # Soket DataGen — a synthetic-data spine on top of DataDesigner
+      2
+      3 This `ext/` workspace adds large-scale, multi-modal synthetic-tra
+        ce generation
+      4 to DataDesigner **without touching its core**. Everything here is
+         additive:
+      5 plugins (entry points), an environment contract, and a thin runne
+        r. DataDesigner
+      6 stays the orchestration/config/export spine; `pip uninstall` any
+        of this and
+     … +68 lines (ctrl+o to expand)
+
+  Ran 1 shell command (ctrl+o to expand)
+
+● The spine is built and runs end-to-end against your real 922-subtask workbook
+  — compile → route (reproduces the sheet's 821/78/23 split) → generate → grade
+  → classify → ledger, all green. Now the workflow artifact. Let me set it up
+  properly.
+
+● Artifact(quickstart other without design systems)
+  ⎿  sent page-design guidance, left design systems out
+
+● The design guidance is loaded. Now I'll build the workflow artifact — a
+  theme-aware page with the pipeline diagram, the real routing counts, the env
+  adapters, and the proof-of-run numbers.
+
+  Made 1 scratchpad edit +193 (ctrl+o to expand)
+
+● Artifact("soket-datagen-workflow.html")
+  ⎿  Published ⧉ https://claude.ai/artifact/BQadc82RkNAhcMb8DzQirx
+
+● Built and published. Here's where things stand.
+
+  What I built — ext/ in your fork, branch feat/soket-datagen-spine
+
+  A runnable synthetic-data spine that sits on top of DataDesigner without
+  touching its packages/ core. Everything is additive — plugins, an env
+  contract, and a thin runner.
+
+  It runs end-to-end on your real workbook, offline:
+  - compile → 922 subtasks from Cybersecurity Taxonomy.xlsx → registry.parquet,
+    validation OK
+  - plan → routing reproduces the sheet's own totals exactly: 821 SGL · 78 AGT
+    (57 container + 21 isolated) · 23 MLT
+  - generate --area SO → 60 scenarios sampled → routed → graded → classified
+    with all 6 taxonomy dims → rolled into a live ledger
+  - 7/7 router + catalog tests pass
+
+  The structure (the answer to "can it do X"): one spine, and only two things
+  change per task family — a seed reader (what the input is) and an env adapter
+  (setup_session / execute / grade / cleanup). Your three examples are already
+  scaffolded as adapters:
+  - cwebench.py (ext/envs/cwebench.py) — CWE xlsx → per-CWE container → fix →
+    verify
+  - repo_audit.py (ext/envs/repo_audit.py) — GitHub URL → build → find vuln →
+    report → patch (build is the agent's first phase, so failed builds become
+    signal)
+  - offsec_target.py (ext/envs/offsec_target.py) — authorized-lab red-team,
+    authz-gated + isolated no-egress
+
+  Core spine: router.py (ext/core/router.py), env_contract.py
+  (ext/core/env_contract.py), agent_adapter.py (ext/core/agent_adapter.py) (loop
+  is the default policy via LoopPolicy, with an EchoPolicy for offline runs),
+  classify.py (ext/core/classify.py), ledger.py (ext/core/ledger.py). Full map
+  in ext/README.md.
+
+  Workflow artifact
+
+  ⧉ https://claude.ai/artifact/BQadc82RkNAhcMb8DzQirx — the five-stage spine,
+  the live routing table, the env adapters, and the proof-of-run numbers. It's
+  private to you; share from its Share menu if you want the team to open it.
+
+  What's real vs. seam
+
+  The spine (compile, route, sample, classify, ledger, lifecycle, SGL/MLT
+  offline) executes now. The four cluster touch-points are clearly marked seams:
+  the loop --print invocation, the execute container forwarding, the grade
+  verifiers, and the GLM model_fn for SGL. Those are Phase 1 — wiring one
+  ARVO/CWE task through a real container is the next concrete step.
+
+  I committed nothing yet — the work is on the branch, uncommitted. Want me to
+  commit it, or wire the first real CWE/cybergym task through LoopPolicy next?
+
+❯ i shared that as a sample dont include and bend the pipeline inclined to that
+  specific use i want it to be general synthetic data genenration pipeline
+
+● You're right — I over-fit it to that cyber sample. Let me generalize: the
+  taxonomy becomes declared data, not baked-in code, and the domain-specific
+  pieces move out to examples. The spine stays identical.
+
+  Let me rewrite the core so nothing cyber is hardcoded.
+
+● Write(saravanan/DataDesigner/ext/catalog/schema.py)  ⎿  Added 84 lines, removed 74 lines
+        1  # SPDX-FileCopyrightText: Copyright (c) 2026 Soket Labs. All r
+           ights reserved.
+        2  # SPDX-License-Identifier: Apache-2.0
+        3 -"""The 6-dimensional taxonomy that every generated trace is la
+          -belled with.                                                  
+        3 +"""Domain-agnostic taxonomy for the generation spine.         
+        4 
+        5 -This is the control-plane schema. A row in the compiled regist
+          -ry is one                                                     
+        6 -*subtask* — the atomic unit the sampler expands into N concret
+          -e scenarios.                                                  
+        7 -The six dimensions are the routing keys: ``mode`` + ``check`` 
+          -+ ``posture``                                                 
+        8 -deterministically select which engine runs a task and which gr
+          -ader scores it.                                               
+        5 +Nothing here knows about any domain. Two things are universal 
+          +to *any* synthetic                                            
+        6 +data task and so are the only hardcoded concepts:             
+        7 +                                                              
+        8 +  * Engine -- how the task is produced: single-turn, multi-tur
+          +n, or agentic.                                                
+        9 +  * Check  -- how the task is graded: exact, rubric, execute, 
+          +or expert.                                                    
+       10 +                                                              
+       11 +Everything else about a catalog -- its id column, which column
+          +s form the prompt,                                            
+       12 +and any number of label dimensions (domain, difficulty, langua
+          +ge, category,                                                 
+       13 +posture, ... whatever a given catalog uses) -- is *declared* a
+          +t runtime in a                                                
+       14 +``TaxonomySpec``. The cyber workbook, a CWE list, a finance ca
+          +talog, or a plain                                             
+       15 +prompt all describe themselves through a spec; the engine code
+          + never changes.                                               
+       16  """
+       17 
+       18  from __future__ import annotations
+       19 
+       20 +from dataclasses import dataclass, field                      
+       21  from enum import Enum
+       22 
+       23 
+       16 -class Posture(str, Enum):                                     
+       17 -    DEFENSIVE = "DEF"                                         
+       18 -    OFFENSIVE = "OFF"                                         
+       24 +class Engine(str, Enum):                                      
+       25 +    """How a task is produced. Catalog values map onto these v
+          +ia the spec."""                                               
+       26 
+       27 +    SGL = "sgl"  # single-turn prompt -> response   (native Da
+          +taDesigner LLM columns)                                       
+       28 +    MLT = "mlt"  # multi-turn conversation                    
+       29 +    AGT = "agt"  # agentic workflow w/ tool calls inside an en
+          +vironment                                                     
+       30 
+       21 -class Mode(str, Enum):                                        
+       22 -    """Decides which engine runs the task."""                 
+       31 
+       24 -    SGL = "SGL"  # single-turn prompt -> response   (native Da
+          -taDesigner LLM columns)                                       
+       25 -    AGT = "AGT"  # agentic workflow w/ tool calls    (loop age
+          -nt inside a Gym env)                                          
+       26 -    MLT = "MLT"  # multi-turn conversation           (loop per
+          -sonas)                                                        
+       27 -                                                              
+       28 -                                                              
+       32  class Check(str, Enum):
+       30 -    """Decides which grader scores the task."""               
+       33 +    """How a task is graded. Catalog values map onto these via
+          + the spec."""                                                 
+       34 
+       32 -    EXACT = "EXACT"      # deterministic / exact match        
+          --> expression                                                 
+       33 -    RUBRIC = "RUBRIC"    # structured rubric / LLM-judge      
+          - -> judge column                                              
+       34 -    EXECUTE = "EXECUTE"  # verified by running the output     
+          - -> env.grade()                                               
+       35 -    EXPERT = "EXPERT"    # human SME review                   
+          - -> skipped by auto runner                                    
+       35 +    EXACT = "exact"      # deterministic / exact match   -> ex
+          +pression                                                      
+       36 +    RUBRIC = "rubric"    # structured rubric / LLM-judge  -> j
+          +udge column                                                   
+       37 +    EXECUTE = "execute"  # verified by running the output -> e
+          +nv.grade()                                                    
+       38 +    EXPERT = "expert"    # human review                   -> s
+          +kipped by auto runner                                         
+       39 
+       40 
+       38 -# Type (Action): what the model is asked to *do*. Drives promp
+          -t shape + output contract.                                    
+       39 -ACTION_TYPES = {                                              
+       40 -    "DET": "Find issues / vulnerabilities / anomalies",       
+       41 -    "PLN": "Plan / design / recommend controls or steps",     
+       42 -    "CLS": "Classify / decide / label (verdict)",             
+       43 -    "WRT": "Write new document / report / notice",            
+       44 -    "COD": "Write code / query / rule / config",              
+       45 -    "CMP": "Compare / match / reconcile datasets",            
+       46 -    "EXT": "Extract structured entities / fields",            
+       47 -    "SCR": "Score / rank / prioritize",                       
+       48 -    "ANS": "Answer from domain knowledge",                    
+       49 -    "DIA": "Diagnose / investigate root cause",               
+       50 -    "CAL": "Calculate metrics / deadlines / costs",           
+       51 -    "ACT": "Act with tools (execute multi-step actions)",     
+       52 -    "RWR": "Rewrite / convert / translate / decode",          
+       53 -    "SUM": "Summarize given material",                        
+       41 +# Common catalog spellings mapped to canonical engine/check co
+          +des. A spec may                                               
+       42 +# extend or replace these; they are only defaults so most cata
+          +logs "just work".                                             
+       43 +DEFAULT_ENGINE_MAP = {                                        
+       44 +    "sgl": "sgl", "single": "sgl", "single-turn": "sgl", "ones
+          +hot": "sgl", "one-shot": "sgl",                               
+       45 +    "mlt": "mlt", "multi": "mlt", "multi-turn": "mlt", "conver
+          +sation": "mlt", "chat": "mlt",                                
+       46 +    "agt": "agt", "agent": "agt", "agentic": "agt", "tool": "a
+          +gt", "tools": "agt", "env": "agt",                            
+       47  }
+       55 -                                                              
+       56 -# Input (In): the artifact the task operates on. Drives what t
+          -he sampler synthesizes/attaches.                              
+       57 -INPUT_TYPES = {                                               
+       58 -    "DOC": "Documents, policies, advisories, emails",         
+       59 -    "COD": "Source code, configs, IaC, scripts, binaries",    
+       60 -    "TAB": "Tables, CSVs, inventories, scanner exports",      
+       61 -    "LOG": "SIEM logs, Sysmon, CloudTrail, PCAPs, EDR",       
+       62 -    "Q": "Question only (no attached artifact)",              
+       63 -    "SYS": "Live system / sandbox / tool environment",        
+       64 -    "MIX": "Mixed case file (logs + docs + tables)",          
+       65 -    "CHT": "Conversation / chat / SMS / call transcript",     
+       66 -    "MED": "Images, screenshots, audio, or video",            
+       67 -    "FRM": "Forms, certificates, or scans (XML/QR)",          
+       48 +DEFAULT_CHECK_MAP = {                                         
+       49 +    "exact": "exact", "match": "exact", "deterministic": "exac
+          +t",                                                           
+       50 +    "rubric": "rubric", "judge": "rubric", "llm-judge": "rubri
+          +c", "llm": "rubric",                                          
+       51 +    "execute": "execute", "exec": "execute", "run": "execute",
+          + "verify": "execute",                                         
+       52 +    "expert": "expert", "human": "expert", "sme": "expert",   
+       53  }
+       54 
+       70 -# Canonical registry columns (one row == one subtask).        
+       71 -REGISTRY_COLUMNS = [                                          
+       72 -    "address",        # CYB/<DEF|OFF>/<AREA>-<TASK>.<SUBTASK> 
+          - (stable id)                                                  
+       73 -    "area_code",      # SO, VM, AS, ...                       
+       74 -    "area_name",                                              
+       75 -    "task_code",      # SO-01                                 
+       76 -    "task_name",                                              
+       77 -    "subtask_code",   # SO-01.01                              
+       78 -    "description",    # the subtask text -> becomes the scenar
+          -io prompt                                                     
+       79 -    "posture",        # DEF | OFF                             
+       80 -    "action_type",    # DET, PLN, ...                         
+       81 -    "input_type",     # DOC, LOG, SYS, ...                    
+       82 -    "mode",           # SGL | AGT | MLT                       
+       83 -    "check",          # EXACT | RUBRIC | EXECUTE | EXPERT  (de
+          -faulted if absent in sheet)                                   
+       84 -    "phase",          # P1..P4                                
+       85 -    "target_rows",    # how many scenarios to generate for thi
+          -s subtask                                                     
+       86 -    "collected_rows", # ledger: how many captured so far      
+       87 -]                                                             
+       55 +# Reserved registry columns the engine relies on. Everything e
+          +lse is a label.                                               
+       56 +RESERVED_COLUMNS = {"id", "prompt", "engine", "check", "sandbo
+          +x", "target_rows", "collected_rows"}                          
+       57 
+       58 
+       90 -def default_check(mode: str, action_type: str) -> str:        
+       91 -    """When the sheet leaves Check blank, infer a sane default
+          - from mode + action."""                                       
+       92 -    if mode == Mode.AGT.value:                                
+       93 -        return Check.EXECUTE.value                            
+       94 -    if action_type in ("CLS", "EXT", "CMP", "CAL", "SCR"):    
+       95 -        return Check.EXACT.value                              
+       96 -    return Check.RUBRIC.value                                 
+       59 +@dataclass                                                    
+       60 +class TaxonomySpec:                                           
+       61 +    """Declarative description of a catalog. This is the only 
+          +place a domain is 'known'.                                    
+       62 +                                                              
+       63 +    Attributes:                                               
+       64 +        id_column: source column holding a unique id/address p
+          +er task family.                                               
+       65 +        prompt_columns: source columns composed (in order) int
+          +o the task prompt.                                            
+       66 +        engine_column: source column whose value selects the E
+          +ngine (optional:                                              
+       67 +            when absent, everything routes to SGL unless ``def
+          +ault_engine`` is set).                                        
+       68 +        check_column: source column whose value selects the Ch
+          +eck (optional).                                               
+       69 +        label_columns: arbitrary dimensions carried onto every
+          + trace and rolled                                             
+       70 +            up in the ledger (domain, difficulty, category, po
+          +sture, ...).                                                  
+       71 +        target_column / collected_column: volume + ledger colu
+          +mns.                                                          
+       72 +        sandbox_column: optional column flagging a task that n
+          +eeds an isolated                                              
+       73 +            (no-egress) sandbox; purely generic, no domain mea
+          +ning.                                                         
+       74 +        engine_map / check_map: catalog-value -> canonical-cod
+          +e lookups.                                                    
+       75 +        default_engine / default_check: used when a column/val
+          +ue is missing.                                                
+       76 +    """                                                       
+       77 +                                                              
+       78 +    id_column: str                                            
+       79 +    prompt_columns: list[str]                                 
+       80 +    engine_column: str | None = None                          
+       81 +    check_column: str | None = None                           
+       82 +    label_columns: list[str] = field(default_factory=list)    
+       83 +    target_column: str = "target_rows"                        
+       84 +    collected_column: str = "collected_rows"                  
+       85 +    sandbox_column: str | None = None                         
+       86 +    engine_map: dict[str, str] = field(default_factory=lambda:
+          + dict(DEFAULT_ENGINE_MAP))                                    
+       87 +    check_map: dict[str, str] = field(default_factory=lambda: 
+          +dict(DEFAULT_CHECK_MAP))                                      
+       88 +    default_engine: str = "sgl"                               
+       89 +    default_check: str = ""                                   
+       90 +                                                              
+       91 +    def map_engine(self, value: object) -> str:               
+       92 +        key = str(value).strip().lower()                      
+       93 +        return self.engine_map.get(key, self.default_engine)  
+       94 +                                                              
+       95 +    def map_check(self, value: object, engine: str) -> str:   
+       96 +        key = str(value).strip().lower()                      
+       97 +        if key in self.check_map:                             
+       98 +            return self.check_map[key]                        
+       99 +        if self.default_check:                                
+      100 +            return self.default_check                         
+      101 +        return infer_check(engine)                            
+      102 +                                                              
+      103 +                                                              
+      104 +def infer_check(engine: str) -> str:                          
+      105 +    """When a catalog omits Check, pick a sane default from th
+          +e engine."""                                                  
+      106 +    return Check.EXECUTE.value if engine == Engine.AGT.value e
+          +lse Check.RUBRIC.value                                        
+
+● Write(saravanan/DataDesigner/ext/catalog/compile.py)
+  ⎿  Added 161 lines, removed 97 lines
+        1  # SPDX-FileCopyrightText: Copyright (c) 2026 Soket Labs. All r
+           ights reserved.
+        2  # SPDX-License-Identifier: Apache-2.0
+        3 -"""Compile a taxonomy workbook into the machine-readable task 
+          -registry.                                                     
+        3 +"""Compile any tabular catalog into the machine-readable task 
+          +registry.                                                     
+        4 
+        5 -The workbook (e.g. ``Cybersecurity Taxonomy.xlsx``) is the sou
+          -rce of truth                                                  
+        6 -authored by humans. This turns its ``Subtasks Tracker`` sheet 
+          -into                                                          
+        7 -``registry.parquet`` + ``registry.jsonl`` — the seed that ``dd
+          --taxonomy-seed``                                              
+        8 -feeds into DataDesigner.                                      
+        5 +A *catalog* is a table (xlsx / csv / parquet / jsonl) where ea
+          +ch row is a task                                              
+        6 +family. A ``TaxonomySpec`` says which columns mean what; this 
+          +reads the table,                                              
+        7 +maps it to the canonical registry schema, and writes ``registr
+          +y.parquet``.                                                  
+        8 
+       10 -The same compiler works for any future catalog (a CWE list, a 
+          -repo list,                                                    
+       11 -finance/legal domains) as long as it exposes the subtask colum
+          -ns; unknown                                                   
+       12 -sheets are mapped by header name, not position.               
+        9 +The compiler is domain-agnostic: give it a CWE list, a finance
+          + catalog, a prompt                                            
+       10 +sheet, or the cyber sample and it works, as long as a spec des
+          +cribes the columns.                                           
+       11 +When no spec is given, one is *inferred* from the headers.    
+       12 
+       14 -Usage:                                                        
+       15 -    python -m ext.catalog.compile "/path/Cybersecurity Taxonom
+          -y.xlsx" ext/catalog/registry                                  
+       13 +    python -m ext.catalog.compile catalog.xlsx out_stem [--she
+          +et NAME]                                                      
+       14  """
+       15 
+       16  from __future__ import annotations
+       17 
+       18 +import argparse                                               
+       19  import json
+       21 -import sys                                                    
+       20  from pathlib import Path
+       21 
+       22  import pandas as pd
+       23 
+       26 -from ext.catalog.schema import REGISTRY_COLUMNS, default_check
+       24 +from ext.catalog.schema import RESERVED_COLUMNS, Check, Engine
+          +, TaxonomySpec                                                
+       25 
+       28 -# Map the workbook's human headers -> registry columns. Matchi
+          -ng is by header text,                                         
+       29 -# so re-ordering columns in the sheet does not break the compi
+          -le.                                                           
+       30 -_HEADER_MAP = {                                               
+       31 -    "Unique Address": "address",                              
+       32 -    "Area Code": "area_code",                                 
+       33 -    "Area Name": "area_name",                                 
+       34 -    "Task Code": "task_code",                                 
+       35 -    "Task Name": "task_name",                                 
+       36 -    "Subtask Code": "subtask_code",                           
+       37 -    "Subtask Description": "description",                     
+       38 -    "Posture": "posture",                                     
+       39 -    "Type": "action_type",                                    
+       40 -    "Input (In)": "input_type",                               
+       41 -    "Mode": "mode",                                           
+       42 -    "Check": "check",                                         
+       43 -    "Phase": "phase",                                         
+       44 -    "Target SFT Rows": "target_rows",                         
+       45 -    "SFT Rows Collected": "collected_rows",                   
+       46 -}                                                             
+       26 +# Canonical registry columns (one row == one task family).    
+       27 +REGISTRY_COLUMNS = ["id", "prompt", "engine", "check", "sandbo
+          +x", "target_rows", "collected_rows"]                          
+       28 
+       48 -_POSTURE_WORD = {"Defensive": "DEF", "Offensive": "OFF", "DEF"
+          -: "DEF", "OFF": "OFF"}                                        
+       29 +_PROMPTY = ("description", "prompt", "task", "instruction", "t
+          +ext", "question", "name", "title")                            
+       30 +_ID_HINTS = ("address", "id", "uid", "key", "code", "cwe")    
+       31 +_ENGINE_HINTS = ("mode", "engine", "turn")                    
+       32 +_CHECK_HINTS = ("check", "eval", "grader", "grade")           
+       33 
+       34 
+       51 -def _find_header_row(raw: pd.DataFrame) -> int:               
+       52 -    """The tracker sheets carry title/among rows before the re
+          -al header row."""                                             
+       53 -    for i in range(min(8, len(raw))):                         
+       54 -        row = {str(v).strip() for v in raw.iloc[i].tolist()}  
+       55 -        if "Unique Address" in row and "Subtask Description" i
+          -n row:                                                        
+       56 -            return i                                          
+       57 -    raise ValueError("Could not locate the subtask header row 
+          -in the sheet.")                                               
+       35 +def read_table(path: str, sheet: str | None = None) -> pd.Data
+          +Frame:                                                        
+       36 +    p = Path(path)                                            
+       37 +    ext = p.suffix.lower()                                    
+       38 +    if ext in (".xlsx", ".xls"):                              
+       39 +        return _read_sheet(path, sheet)                       
+       40 +    if ext == ".csv":                                         
+       41 +        return pd.read_csv(path)                              
+       42 +    if ext == ".tsv":                                         
+       43 +        return pd.read_csv(path, sep="\t")                    
+       44 +    if ext == ".parquet":                                     
+       45 +        return pd.read_parquet(path)                          
+       46 +    if ext in (".jsonl", ".ndjson"):                          
+       47 +        return pd.read_json(path, lines=True)                 
+       48 +    if ext == ".json":                                        
+       49 +        return pd.read_json(path)                             
+       50 +    raise ValueError(f"unsupported catalog format: {ext}")    
+       51 
+       52 
+       60 -def compile_workbook(xlsx_path: str, sheet: str = "922 Subtask
+          -s Tracker") -> pd.DataFrame:                                  
+       61 -    raw = pd.read_excel(xlsx_path, sheet_name=sheet, header=No
+          -ne)                                                           
+       53 +def _read_sheet(path: str, sheet: str | None) -> pd.DataFrame:
+       54 +    """Pick the sheet and find the header row (tolerates banne
+          +r rows above it)."""                                          
+       55 +    xls = pd.ExcelFile(path)                                  
+       56 +    name = sheet or _best_sheet(xls)                          
+       57 +    raw = pd.read_excel(path, sheet_name=name, header=None)   
+       58      header_row = _find_header_row(raw)
+       63 -    df = pd.read_excel(xlsx_path, sheet_name=sheet, header=hea
+          -der_row)                                                      
+       64 -    df = df.rename(columns={k: v for k, v in _HEADER_MAP.items
+          -() if k in df.columns})                                       
+       59 +    return pd.read_excel(path, sheet_name=name, header=header_
+          +row)                                                          
+       60 
+       66 -    # Keep only real subtask rows (those with an address).    
+       67 -    df = df[df["address"].astype(str).str.startswith(("CYB/", 
+          -"FIN/", "LAW/", "BANK/", "DEF/", "OFF/"))].copy()             
+       61 
+       69 -    df["posture"] = df["posture"].map(lambda v: _POSTURE_WORD.
+          -get(str(v).strip(), str(v).strip()))                          
+       70 -    for numeric in ("target_rows", "collected_rows"):         
+       71 -        if numeric in df.columns:                             
+       72 -            df[numeric] = pd.to_numeric(df[numeric], errors="c
+          -oerce").fillna(0).astype(int)                                 
+       73 -        else:                                                 
+       74 -            df[numeric] = 0                                   
+       62 +def _best_sheet(xls: pd.ExcelFile) -> str:                    
+       63 +    # Prefer the sheet with the most data rows (the tracker, n
+          +ot a dashboard).                                              
+       64 +    best, best_rows = xls.sheet_names[0], -1                  
+       65 +    for n in xls.sheet_names:                                 
+       66 +        rows = len(pd.read_excel(xls, sheet_name=n, header=Non
+          +e))                                                           
+       67 +        if rows > best_rows:                                  
+       68 +            best, best_rows = n, rows                         
+       69 +    return best                                               
+       70 
+       76 -    # Fill a Check default where the sheet left it blank.     
+       77 -    if "check" not in df.columns:                             
+       78 -        df["check"] = ""                                      
+       79 -    df["check"] = df.apply(                                   
+       80 -        lambda r: str(r["check"]).strip() or default_check(str
+          -(r["mode"]).strip(), str(r["action_type"]).strip()),          
+       81 -        axis=1,                                               
+       71 +                                                              
+       72 +def _find_header_row(raw: pd.DataFrame) -> int:               
+       73 +    for i in range(min(10, len(raw))):                        
+       74 +        cells = [str(v).strip() for v in raw.iloc[i].tolist() 
+          +if str(v).strip() and str(v) != "nan"]                        
+       75 +        # Heuristic: the header row has several short, non-num
+          +eric, unique labels.                                          
+       76 +        if len(cells) >= 3 and len(set(cells)) == len(cells) a
+          +nd not any(c.replace(".", "").isdigit() for c in cells):      
+       77 +            if any(h in " ".join(cells).lower() for h in _PROM
+          +PTY + _ID_HINTS):                                             
+       78 +                return i                                      
+       79 +    return 0                                                  
+       80 +                                                              
+       81 +                                                              
+       82 +def infer_spec(df: pd.DataFrame) -> TaxonomySpec:             
+       83 +    """Build a reasonable spec from headers when the caller gi
+          +ves none."""                                                  
+       84 +    lower = {c: str(c).strip().lower() for c in df.columns}   
+       85 +                                                              
+       86 +    def find(hints: tuple[str, ...]) -> str | None:           
+       87 +        for col, lc in lower.items():                         
+       88 +            if any(h in lc for h in hints):                   
+       89 +                return col                                    
+       90 +        return None                                           
+       91 +                                                              
+       92 +    id_col = find(_ID_HINTS) or df.columns[0]                 
+       93 +    engine_col = find(_ENGINE_HINTS)                          
+       94 +    check_col = find(_CHECK_HINTS)                            
+       95 +    prompt_cols = [c for c, lc in lower.items() if any(h in lc
+          + for h in _PROMPTY)] or [id_col]                              
+       96 +    used = {id_col, engine_col, check_col, *prompt_cols}      
+       97 +    labels = [c for c in df.columns if c not in used and not l
+          +ower[c].startswith(("target", "sft", "collected", "remaining",
+          + "%"))]                                                       
+       98 +    return TaxonomySpec(                                      
+       99 +        id_column=id_col,                                     
+      100 +        prompt_columns=prompt_cols,                           
+      101 +        engine_column=engine_col,                             
+      102 +        check_column=check_col,                               
+      103 +        label_columns=labels,                                 
+      104      )
+      105 
+       84 -    for col in REGISTRY_COLUMNS:                              
+       85 -        if col not in df.columns:                             
+       86 -            df[col] = ""                                      
+       87 -    return df[REGISTRY_COLUMNS].reset_index(drop=True)        
+      106 
+      107 +def apply_spec(df: pd.DataFrame, spec: TaxonomySpec) -> pd.Dat
+          +aFrame:                                                       
+      108 +    """Map an arbitrary catalog DataFrame onto the canonical r
+          +egistry."""                                                   
+      109 +    out = pd.DataFrame()                                      
+      110 +    out["id"] = df[spec.id_column].astype(str).str.strip()    
+      111 +    out = out[out["id"].ne("") & out["id"].ne("nan")].reset_in
+          +dex(drop=True)                                                
+      112 +    src = df.loc[out.index] if len(out) == len(df) else df.res
+          +et_index(drop=True).loc[out.index]                            
+      113 +    src = df.reset_index(drop=True)                           
+      114 +    src = src[src[spec.id_column].astype(str).str.strip().ne("
+          +") & src[spec.id_column].astype(str).str.strip().ne("nan")].re
+          +set_index(drop=True)                                          
+      115 
+       90 -def validate(df: pd.DataFrame) -> list[str]:                  
+       91 -    """Return a list of problems; empty means the registry is 
+          -well-formed."""                                               
+       92 -    from ext.catalog.schema import ACTION_TYPES, Check, INPUT_
+          -TYPES, Mode, Posture                                          
+      116 +    out = pd.DataFrame({"id": src[spec.id_column].astype(str).
+          +str.strip()})                                                 
+      117 +    out["prompt"] = src.apply(lambda r: _compose_prompt(r, spe
+          +c), axis=1)                                                   
+      118 +    out["engine"] = (                                         
+      119 +        src[spec.engine_column].map(spec.map_engine) if spec.e
+          +ngine_column in src.columns else spec.default_engine          
+      120 +    )                                                         
+      121 +    out["engine"] = out["engine"].fillna(spec.default_engine) 
+      122 +    out["check"] = [                                          
+      123 +        spec.map_check(src[spec.check_column].iloc[i] if spec.
+          +check_column in src.columns else "", out["engine"].iloc[i])   
+      124 +        for i in range(len(src))                              
+      125 +    ]                                                         
+      126 +    out["sandbox"] = (                                        
+      127 +        src[spec.sandbox_column].astype(str).str.strip().str.l
+          +ower().isin(("1", "true", "yes", "isolated", "off"))          
+      128 +        if spec.sandbox_column and spec.sandbox_column in src.
+          +columns                                                       
+      129 +        else False                                            
+      130 +    )                                                         
+      131 +    out["target_rows"] = _as_int(src, spec.target_column)     
+      132 +    out["collected_rows"] = _as_int(src, spec.collected_column
+          +)                                                             
+      133 
+      134 +    # Carry every declared label dimension verbatim (these dri
+          +ve classify + ledger).                                        
+      135 +    for col in spec.label_columns:                            
+      136 +        if col in src.columns:                                
+      137 +            key = _label_key(col)                             
+      138 +            out[key] = src[col].astype(str).str.strip()       
+      139 +    return out.reset_index(drop=True)                         
+      140 +                                                              
+      141 +                                                              
+      142 +def _compose_prompt(row: pd.Series, spec: TaxonomySpec) -> str
+          +:                                                             
+      143 +    parts = []                                                
+      144 +    for col in spec.prompt_columns:                           
+      145 +        if col in row and str(row[col]).strip() and str(row[co
+          +l]) != "nan":                                                 
+      146 +            parts.append(str(row[col]).strip())               
+      147 +    return "\n".join(parts)                                   
+      148 +                                                              
+      149 +                                                              
+      150 +def _as_int(df: pd.DataFrame, col: str) -> pd.Series:         
+      151 +    if col in df.columns:                                     
+      152 +        return pd.to_numeric(df[col], errors="coerce").fillna(
+          +0).astype(int)                                                
+      153 +    return pd.Series([0] * len(df))                           
+      154 +                                                              
+      155 +                                                              
+      156 +def _label_key(col: str) -> str:                              
+      157 +    key = str(col).strip().lower().replace(" ", "_").replace("
+          +(", "").replace(")", "").replace("/", "_")                    
+      158 +    return f"label_{key}" if key in RESERVED_COLUMNS else key 
+      159 +                                                              
+      160 +                                                              
+      161 +def validate(df: pd.DataFrame) -> list[str]:                  
+      162      problems: list[str] = []
+       95 -    valid = {                                                 
+       96 -        "posture": {p.value for p in Posture},                
+       97 -        "mode": {m.value for m in Mode},                      
+       98 -        "check": {c.value for c in Check},                    
+       99 -        "action_type": set(ACTION_TYPES),                     
+      100 -        "input_type": set(INPUT_TYPES),                       
+      101 -    }                                                         
+      102 -    for col, allowed in valid.items():                        
+      103 -        bad = sorted(set(df[col].astype(str).str.strip()) - al
+          -lowed - {""})                                                 
+      104 -        if bad:                                               
+      105 -            problems.append(f"column {col!r} has unknown value
+          -s: {bad}")                                                    
+      106 -    dupes = df["address"][df["address"].duplicated()].tolist()
+      163 +    bad_engine = sorted(set(df["engine"]) - {e.value for e in 
+          +Engine})                                                      
+      164 +    if bad_engine:                                            
+      165 +        problems.append(f"unknown engine codes: {bad_engine}")
+      166 +    bad_check = sorted(set(df["check"]) - {c.value for c in Ch
+          +eck})                                                         
+      167 +    if bad_check:                                             
+      168 +        problems.append(f"unknown check codes: {bad_check}")  
+      169 +    dupes = df["id"][df["id"].duplicated()].tolist()          
+      170      if dupes:
+      108 -        problems.append(f"duplicate addresses: {dupes[:5]}")  
+      171 +        problems.append(f"duplicate ids: {dupes[:5]}")        
+      172      return problems
+      173 
+      174 
+      175 +def compile_catalog(path: str, spec: TaxonomySpec | None = Non
+          +e, sheet: str | None = None) -> pd.DataFrame:                 
+      176 +    df = read_table(path, sheet)                              
+      177 +    spec = spec or infer_spec(df)                             
+      178 +    return apply_spec(df, spec)                               
+      179 +                                                              
+      180 +                                                              
+      181  def main() -> None:
+      113 -    if len(sys.argv) < 3:                                     
+      114 -        print(__doc__)                                        
+      115 -        raise SystemExit(2)                                   
+      116 -    xlsx_path, out_stem = sys.argv[1], sys.argv[2]            
+      117 -    df = compile_workbook(xlsx_path)                          
+      118 -    problems = validate(df)                                   
+      119 -    out = Path(out_stem)                                      
+      182 +    ap = argparse.ArgumentParser(description=__doc__)         
+      183 +    ap.add_argument("catalog")                                
+      184 +    ap.add_argument("out")                                    
+      185 +    ap.add_argument("--sheet", default=None)                  
+      186 +    args = ap.parse_args()                                    
+      187 +                                                              
+      188 +    df = compile_catalog(args.catalog, sheet=args.sheet)      
+      189 +    out = Path(args.out)                                      
+      190      out.parent.mkdir(parents=True, exist_ok=True)
+      191      df.to_parquet(out.with_suffix(".parquet"), index=False)
+      122 -    out.with_suffix(".jsonl").write_text(                     
+      123 -        "\n".join(json.dumps(r, ensure_ascii=False) for r in d
+          -f.to_dict(orient="records"))                                  
+      124 -    )                                                         
+      125 -    print(f"Compiled {len(df)} subtasks -> {out.with_suffix('.
+          -parquet')}")                                                  
+      126 -    print("  by mode:   ", df["mode"].value_counts().to_dict()
+          -)                                                             
+      127 -    print("  by posture:", df["posture"].value_counts().to_dic
+          -t())                                                          
+      128 -    print("  by check:  ", df["check"].value_counts().to_dict(
+          -))                                                            
+      129 -    if problems:                                              
+      130 -        print("VALIDATION WARNINGS:")                         
+      131 -        for p in problems:                                    
+      132 -            print("  -", p)                                   
+      133 -    else:                                                     
+      134 -        print("validation: OK")                               
+      192 +    out.with_suffix(".jsonl").write_text("\n".join(json.dumps(
+          +r, ensure_ascii=False) for r in df.to_dict("records")))       
+      193 +    print(f"compiled {len(df)} task families -> {out.with_suff
+          +ix('.parquet')}")                                             
+      194 +    print("  engines:", df["engine"].value_counts().to_dict())
+      195 +    print("  checks: ", df["check"].value_counts().to_dict()) 
+      196 +    print("  labels: ", [c for c in df.columns if c not in REG
+          +ISTRY_COLUMNS])                                               
+      197 +    problems = validate(df)                                   
+      198 +    print("validation:", "OK" if not problems else problems)  
+      199 
+      200 
+      201  if __name__ == "__main__":
+
+● Let me clean up the duplicated filtering logic in apply_spec:
+
+● Update(saravanan/DataDesigner/ext/catalog/compile.py)
+  ⎿  Added 2 lines, removed 6 lines
+      106 
+      107  def apply_spec(df: pd.DataFrame, spec: TaxonomySpec) -> pd.Dat
+           aFrame:
+      108      """Map an arbitrary catalog DataFrame onto the canonical r
+           egistry."""
+      109 -    out = pd.DataFrame()                                      
+      110 -    out["id"] = df[spec.id_column].astype(str).str.strip()    
+      111 -    out = out[out["id"].ne("") & out["id"].ne("nan")].reset_in
+          -dex(drop=True)                                                
+      112 -    src = df.loc[out.index] if len(out) == len(df) else df.res
+          -et_index(drop=True).loc[out.index]                            
+      113 -    src = df.reset_index(drop=True)                           
+      114 -    src = src[src[spec.id_column].astype(str).str.strip().ne("
+          -") & src[spec.id_column].astype(str).str.strip().ne("nan")].re
+          -set_index(drop=True)                                          
+      109 +    ids = df[spec.id_column].astype(str).str.strip()          
+      110 +    src = df[ids.ne("") & ids.ne("nan")].reset_index(drop=True
+          +)                                                             
+      111 
+      112      out = pd.DataFrame({"id": src[spec.id_column].astype(str).
+           str.strip()})
+      113      out["prompt"] = src.apply(lambda r: _compose_prompt(r, spe
+           c), axis=1)
+
+● Now the router — route purely on engine + check + a generic sandbox flag, no
+  domain concepts:
+
+● Write(saravanan/DataDesigner/ext/core/router.py)
+  ⎿  Added 17 lines, removed 28 lines
+       1  # SPDX-FileCopyrightText: Copyright (c) 2026 Soket Labs. All ri
+          ghts reserved.
+       2  # SPDX-License-Identifier: Apache-2.0
+       3 -"""Deterministic routing: a subtask's (mode, check, posture) se
+         -lect engine + grader.                                          
+       3 +"""Deterministic routing: a task's (engine, check) select how i
+         +t runs and grades.                                             
+       4 
+       5 -This is the heart of "one spine, many task families". The route
+         -r is a pure                                                    
+       6 -function — no I/O — so it is trivially testable and the whole d
+         -ispatch policy                                                 
+       7 -lives in one place.                                            
+       5 +Pure function, no domain knowledge. The only inputs are the two
+         + universal                                                     
+       6 +dimensions plus an optional generic ``sandbox`` flag a catalog 
+         +may set on tasks                                               
+       7 +that need network isolation. Everything domain-specific is a la
+         +bel the router                                                 
+       8 +never looks at.                                                
+       9  """
+      10 
+      11  from __future__ import annotations
+      12 
+      13  from dataclasses import dataclass
+      14 
+      14 -from ext.catalog.schema import Check, Mode                     
+      15 +from ext.catalog.schema import Check, Engine                   
+      16 
+      17 
+      18  @dataclass(frozen=True)
+     ...
+      20      engine: str   # "sgl" | "mlt" | "agt"
+      21      grader: str   # "exact" | "rubric" | "execute" | "expert"
+      22      needs_env: bool
+      22 -    sandbox_policy: str  # "none" | "container" | "isolated"  (
+         -isolated = OFF, no egress)                                     
+      23 +    sandbox_policy: str  # "none" | "container" | "isolated"   
+      24 
+      25 
+      25 -def route(mode: str, check: str, posture: str) -> Route:       
+      26 -    mode = (mode or "").strip().upper()                        
+      27 -    check = (check or "").strip().upper()                      
+      28 -    posture = (posture or "DEF").strip().upper()               
+      26 +def route(engine: str, check: str, sandbox_isolated: bool = Fal
+         +se) -> Route:                                                  
+      27 +    engine = (engine or Engine.SGL.value).strip().lower()      
+      28 +    grader = (check or Check.RUBRIC.value).strip().lower()     
+      29 +    if engine not in {e.value for e in Engine}:                
+      30 +        engine = Engine.SGL.value                              
+      31 +    if grader not in {c.value for c in Check}:                 
+      32 +        grader = Check.RUBRIC.value                            
+      33 
+      30 -    if mode == Mode.AGT.value:                                 
+      31 -        engine = "agt"                                         
+      32 -    elif mode == Mode.MLT.value:                               
+      33 -        engine = "mlt"                                         
+      34 -    else:                                                      
+      35 -        engine = "sgl"                                         
+      36 -                                                               
+      37 -    grader = {                                                 
+      38 -        Check.EXACT.value: "exact",                            
+      39 -        Check.RUBRIC.value: "rubric",                          
+      40 -        Check.EXECUTE.value: "execute",                        
+      41 -        Check.EXPERT.value: "expert",                          
+      42 -    }.get(check, "rubric")                                     
+      43 -                                                               
+      44 -    needs_env = engine == "agt" or grader == "execute"         
+      34 +    needs_env = engine == Engine.AGT.value or grader == Check.E
+         +XECUTE.value                                                   
+      35      if not needs_env:
+      36          sandbox = "none"
+      47 -    elif posture == "OFF":                                     
+      48 -        sandbox = "isolated"   # offensive: dedicated target, n
+         -o network egress, authz-gated                                  
+      37 +    elif sandbox_isolated:                                     
+      38 +        sandbox = "isolated"   # generic: dedicated, no network
+         + egress                                                        
+      39      else:
+      40          sandbox = "container"
+      51 -                                                               
+      41      return Route(engine=engine, grader=grader, needs_env=needs_
+          env, sandbox_policy=sandbox)
+
+● Now the generic sampler (prompt from the registry's prompt column, labels
+  carried through), the env contract Scenario stays the same but
+  posture→generic, classify/ledger over arbitrary labels:
+
+● Write(saravanan/DataDesigner/ext/core/sampler.py)
+  ⎿  Added 20 lines, removed 26 lines
+       1  # SPDX-FileCopyrightText: Copyright (c) 2026 Soket Labs. All ri
+          ghts reserved.
+       2  # SPDX-License-Identifier: Apache-2.0
+       3 -"""Expand registry subtasks into concrete, graded Scenarios.   
+       3 +"""Expand registry task families into concrete, graded Scenario
+         +s.                                                             
+       4 
+       5 -Volume == sum of each subtask's ``target_rows``. Variety comes 
+         -from the                                                       
+       6 -scenario seed: for DOC/LOG/TAB/CHT inputs the artifact is *synt
+         -hesized* per                                                   
+       7 -scenario; for COD/SYS inputs the artifact is *grounded* in a re
+         -al corpus /                                                    
+       8 -benchmark env. This hybrid is the single knob that trades richn
+         -ess vs cost.                                                   
+       5 +Domain-agnostic. The registry already carries a composed ``prom
+         +pt`` and an                                                    
+       6 +arbitrary set of label columns; the sampler just fans each row 
+         +out into N                                                     
+       7 +variants and carries the labels onto each scenario so classify 
+         ++ ledger can                                                   
+       8 +roll them up later.                                            
+       9 +                                                               
+      10 +Volume == sum of each row's ``target_rows`` (a ``limit_per_task
+         +`` caps it for                                                 
+      11 +demos). Variety comes from the per-variant seed, which a caller
+         + may enrich                                                    
+      12 +(synthesize an artifact, draw from a corpus) without changing t
+         +he spine.                                                      
+      13  """
+      14 
+      15  from __future__ import annotations
+     ...
+      18 
+      19  import pandas as pd
+      20 
+      17 -from ext.catalog.schema import ACTION_TYPES, INPUT_TYPES       
+      21 +from ext.catalog.compile import REGISTRY_COLUMNS               
+      22  from ext.core.agent_adapter import new_scenario_id
+      23  from ext.core.env_contract import Scenario
+      24 
+      21 -_SYNTHESIZED = {"DOC", "LOG", "TAB", "CHT", "MIX", "Q", "FRM", 
+         -"MED"}                                                         
+      22 -_GROUNDED = {"COD", "SYS"}                                     
+      25 
+      26 +def label_columns(registry: pd.DataFrame) -> list[str]:        
+      27 +    return [c for c in registry.columns if c not in REGISTRY_CO
+         +LUMNS]                                                         
+      28 
+      25 -def build_prompt(row: dict, variant: int) -> str:              
+      26 -    action = ACTION_TYPES.get(str(row.get("action_type", "")), 
+         -"")                                                            
+      27 -    inp = INPUT_TYPES.get(str(row.get("input_type", "")), "")  
+      28 -    return (                                                   
+      29 -        f"[{row.get('area_name', '')}] {row.get('task_name', ''
+         -)}\n"                                                          
+      30 -        f"Objective ({row.get('action_type')} — {action}): {row
+         -.get('description', '')}\n"                                    
+      31 -        f"Input ({row.get('input_type')} — {inp}). Variant #{va
+         -riant}.\n"                                                     
+      32 -        f"Posture: {row.get('posture')}."                      
+      33 -    )                                                          
+      29 
+      35 -                                                               
+      36 -def expand(registry: pd.DataFrame, limit_per_subtask: int | Non
+         -e = None) -> Iterator[Scenario]:                               
+      30 +def expand(registry: pd.DataFrame, limit_per_task: int | None =
+         + None) -> Iterator[Scenario]:                                  
+      31 +    labels = label_columns(registry)                           
+      32      for row in registry.to_dict(orient="records"):
+      33          target = int(row.get("target_rows") or 0)
+      39 -        n = min(target, limit_per_subtask) if limit_per_subtask
+         - is not None else target                                       
+      34 +        n = min(target, limit_per_task) if limit_per_task is no
+         +t None else target                                             
+      35          for variant in range(max(n, 0)):
+      41 -            inp = str(row.get("input_type", ""))               
+      36              yield Scenario(
+      43 -                address=str(row["address"]),                   
+      37 +                id=str(row["id"]),                             
+      38                  scenario_id=new_scenario_id(),
+      45 -                prompt=build_prompt(row, variant),             
+      46 -                posture=str(row.get("posture", "DEF")),        
+      47 -                inputs={"grounding": "grounded" if inp in _GROU
+         -NDED else "synthesized", "input_type": inp},                   
+      48 -                meta={"variant": variant, "mode": row.get("mode
+         -"), "check": row.get("check")},                                
+      39 +                prompt=f"{row['prompt']}\n\n(variant #{variant}
+         +)",                                                            
+      40 +                sandbox_isolated=bool(row.get("sandbox", False)
+         +),                                                             
+      41 +                labels={k: row.get(k, "") for k in labels},    
+      42 +                meta={"variant": variant, "engine": row.get("en
+         +gine"), "check": row.get("check")},                            
+      43              )
+
+● Now update the Scenario dataclass to be domain-neutral (id, labels,
+  sandbox_isolated):
+
+● Update(saravanan/DataDesigner/ext/core/env_contract.py)
+  ⎿  Added 4 lines, removed 3 lines
+      25 
+      26  @dataclass
+      27  class Scenario:
+      28 -    """One concrete, graded task instance produced by the sampl
+         -er from a subtask."""                                          
+      28 +    """One concrete, graded task instance produced by the sampl
+         +er from a catalog row."""                                      
+      29 
+      30 -    address: str                       # taxonomy address of th
+         -e source subtask                                               
+      30 +    id: str                            # id of the source task 
+         +family                                                         
+      31      scenario_id: str                   # unique per generated i
+          nstance
+      32      prompt: str                        # the instruction given 
+          to the agent/model
+      33 -    posture: str                       # DEF | OFF  (gates sand
+         -box policy)                                                    
+      33 +    sandbox_isolated: bool = False     # generic: this task nee
+         +ds a no-egress sandbox                                         
+      34 +    labels: dict[str, Any] = field(default_factory=dict)   # ar
+         +bitrary catalog dimensions                                     
+      35      inputs: dict[str, Any] = field(default_factory=dict)   # sy
+          nthesized/attached artifacts
+      36      ground_truth: dict[str, Any] = field(default_factory=dict)
+           # hidden from the agent; used by grade()
+      37      meta: dict[str, Any] = field(default_factory=dict)
+
+● Now update Trajectory (address→id), the agent adapter, engines, classify, and
+  ledger to use the generic id + arbitrary labels:
+
+● Update(saravanan/DataDesigner/ext/core/trajectory.py)
+  ⎿  Added 1 line, removed 1 line
+      29  @dataclass
+      30  class Trajectory:
+      31      scenario_id: str
+      32 -    address: str                                               
+      32 +    id: str                         # id of the source task fam
+         +ily                                                            
+      33      engine: str                     # sgl | mlt | agt
+      34      turns: list[Turn] = field(default_factory=list)
+      35      final_answer: str = ""
+
+● Update(saravanan/DataDesigner/ext/core/trajectory.py)
+  ⎿  Added 1 line, removed 1 line
+      36      reward: float = 0.0
+      37      passed: bool = False
+      38      tier: str = ""
+      39 -    labels: dict[str, Any] = field(default_factory=dict)   # th
+         -e 6 taxonomy dims (classify.py)                                
+      39 +    labels: dict[str, Any] = field(default_factory=dict)   # ca
+         +talog label dims (classify.py)                                 
+      40      usage: dict[str, int] = field(default_factory=dict)
+      41      meta: dict[str, Any] = field(default_factory=dict)
+      42 
+
+  Searched for 1 pattern, ran 1 shell command (ctrl+o to expand)
+
+● Now generic classify + ledger (arbitrary label dimensions, keyed by id):
+
+● Write(saravanan/DataDesigner/ext/core/classify.py)
+  ⎿  Added 13 lines, removed 16 lines
+       1  # SPDX-FileCopyrightText: Copyright (c) 2026 Soket Labs. All ri
+          ghts reserved.
+       2  # SPDX-License-Identifier: Apache-2.0
+       3 -"""Stamp every produced trajectory with its 6 taxonomy dimensio
+         -ns.                                                            
+       3 +"""Stamp every produced trajectory with its catalog label dimen
+         +sions.                                                         
+       4 
+       5 -Because each scenario carries its source subtask's ``address``,
+         - classification                                                
+       6 -is a lookup against the registry — exact, not inferred. This is
+         - what makes the                                                
+       7 -dashboard roll-up trustworthy: a captured trace is counted unde
+         -r exactly the                                                  
+       8 -subtask that produced it.                                      
+       5 +Domain-agnostic: whatever label columns a catalog declared (dom
+         +ain, difficulty,                                               
+       6 +category, language, posture, ...) are carried onto the trace by
+         + exact lookup on                                               
+       7 +the source id. No dimension is hardcoded, so the same classifie
+         +r serves any                                                   
+       8 +catalog.                                                       
+       9  """
+      10 
+      11  from __future__ import annotations
+     ...
+      17 
+      18  class Classifier:
+      19      def __init__(self, registry: pd.DataFrame):
+      20 -        self._by_address = registry.set_index("address").to_dic
+         -t(orient="index")                                              
+      20 +        from ext.core.sampler import label_columns             
+      21 
+      22 +        self._labels = label_columns(registry)                 
+      23 +        self._by_id = registry.set_index("id").to_dict(orient="
+         +index")                                                        
+      24 +                                                               
+      25      def label(self, traj: Trajectory) -> Trajectory:
+      23 -        row = self._by_address.get(traj.address, {})           
+      24 -        traj.labels = {                                        
+      25 -            "area_code": row.get("area_code", ""),             
+      26 -            "posture": row.get("posture", ""),                 
+      27 -            "action_type": row.get("action_type", ""),         
+      28 -            "input_type": row.get("input_type", ""),           
+      29 -            "mode": row.get("mode", ""),                       
+      30 -            "check": row.get("check", ""),                     
+      31 -            "phase": row.get("phase", ""),                     
+      32 -        }                                                      
+      26 +        row = self._by_id.get(traj.id, {})                     
+      27 +        traj.labels = {k: row.get(k, "") for k in self._labels}
+      28 +        traj.labels["engine"] = row.get("engine", traj.engine) 
+      29 +        traj.labels["check"] = row.get("check", "")            
+      30          return traj
+
+● Write(saravanan/DataDesigner/ext/core/ledger.py)
+  ⎿  Added 15 lines, removed 15 lines
+       1  # SPDX-FileCopyrightText: Copyright (c) 2026 Soket Labs. All ri
+          ghts reserved.
+       2  # SPDX-License-Identifier: Apache-2.0
+       3 -"""Roll captured trajectories up into the dashboard ledger.    
+       3 +"""Roll captured trajectories up into a progress ledger.       
+       4 
+       5 -Closes the loop: the workbook's ``SFT Collected`` / ``% Done`` 
+         -columns become                                                 
+       6 -live. Counts roll up per address and per taxonomy dimension, so
+         - the same                                                      
+       7 -numbers the dashboard shows (by Area, by Type, by Posture, by P
+         -hase) fall out                                                 
+       8 -of one group-by. Shard runs each write a delta; ``merge`` combi
+         -nes them.                                                      
+       5 +Domain-agnostic: ``collected`` is counted per task id, and ``su
+         +mmarize`` rolls                                                
+       6 +up by whatever label dimensions the catalog declared (plus engi
+         +ne/check), so a                                                
+       7 +dashboard for any catalog falls out of one group-by. Shard runs
+         + each write a                                                  
+       8 +delta; ``merge`` combines them.                                
+       9 
+      10  Only passing (or best-of-N accepted) trajectories count toward
+          ``collected``.
+      11  """
+     ...
+      16 
+      17  import pandas as pd
+      18 
+      19 +from ext.core.sampler import label_columns                     
+      20  from ext.core.trajectory import Trajectory
+      21 
+      22 
+     ...
+      24      collected: dict[str, int] = {}
+      25      for t in trajectories:
+      26          if t.passed:
+      26 -            collected[t.address] = collected.get(t.address, 0) 
+         -+ 1                                                            
+      27 -    led = registry[["address", "area_code", "posture", "action_
+         -type", "mode", "check", "phase", "target_rows"]].copy()        
+      28 -    led["collected"] = led["address"].map(collected).fillna(0).
+         -astype(int)                                                    
+      27 +            collected[t.id] = collected.get(t.id, 0) + 1       
+      28 +    keep = ["id", "engine", "check", "target_rows", *label_colu
+         +mns(registry)]                                                 
+      29 +    led = registry[[c for c in keep if c in registry.columns]].
+         +copy()                                                         
+      30 +    led["collected"] = led["id"].map(collected).fillna(0).astyp
+         +e(int)                                                         
+      31      led["remaining"] = (led["target_rows"] - led["collected"]).
+          clip(lower=0)
+      32      led["pct_done"] = (led["collected"] / led["target_rows"].re
+          place(0, pd.NA) * 100).fillna(0).round(1)
+      33      return led
+      34 
+      35 
+      36  def summarize(ledger: pd.DataFrame) -> dict[str, pd.DataFrame]:
+      35 -    """The dashboard views: counts by each taxonomy dimension."
+         -""                                                             
+      37 +    """Dashboard views: totals by each available label dimensio
+         +n (+ engine/check)."""                                         
+      38 +    dims = [c for c in ledger.columns if c not in ("id", "targe
+         +t_rows", "collected", "remaining", "pct_done")]                
+      39      views = {}
+      37 -    for dim in ("area_code", "posture", "action_type", "mode", 
+         -"check", "phase"):                                             
+      38 -        views[dim] = (                                         
+      39 -            ledger.groupby(dim)[["target_rows", "collected", "r
+         -emaining"]].sum().reset_index()                                
+      40 -        )                                                      
+      40 +    for dim in dims:                                           
+      41 +        views[dim] = ledger.groupby(dim)[["target_rows", "colle
+         +cted", "remaining"]].sum().reset_index()                       
+      42      return views
+      43 
+      44 
+     ...
+      50 
+      51 
+      52  def merge(shards: list[pd.DataFrame]) -> pd.DataFrame:
+      52 -    """Combine per-shard ledger deltas (sum collected, keep tar
+         -gets)."""                                                      
+      53      base = shards[0].copy()
+      54      for other in shards[1:]:
+      55 -        base = base.merge(other[["address", "collected"]], on="
+         -address", suffixes=("", "_b"))                                 
+      55 +        base = base.merge(other[["id", "collected"]], on="id", 
+         +suffixes=("", "_b"))                                           
+      56          base["collected"] = base["collected"] + base["collected
+          _b"]
+      57          base = base.drop(columns=["collected_b"])
+      58      base["remaining"] = (base["target_rows"] - base["collected"
+          ]).clip(lower=0)
+
+● Now move the three domain-specific envs out to examples/, and create the cyber
+  example spec. The spine keeps only the generic mock_echo:
+
+  Ran 1 shell command (ctrl+o to expand)
+
+● Update(saravanan/DataDesigner/ext/examples/envs/offsec_target.py)
+  ⎿  Added 2 lines, removed 2 lines
+      37          self._sessions: dict[str, dict] = {}
+      38 
+      39      def setup_session(self, scenario: Scenario) -> str:
+      40 -        if scenario.posture != "OFF":                          
+      41 -            raise ValueError("offsec_target only runs OFF-postu
+         -re scenarios")                                                 
+      40 +        if not scenario.sandbox_isolated:                      
+      41 +            raise ValueError("offsec_target requires an isolate
+         +d (no-egress) sandbox; set the catalog sandbox flag")          
+      42          # Phase: boot the lab target on an isolated network, no
+           egress.
+      43          sid = uuid.uuid4().hex
+      44          self._sessions[sid] = {"scenario": scenario, "target":
+          self.target}
+
+● Now create the cyber spec as an example (showing how a domain plugs in), and
+  rewrite the generic runner:
+
+● Write(saravanan/DataDesigner/ext/examples/cyber_spec.py)
+  ⎿  Wrote 31 lines to saravanan/DataDesigner/ext/examples/cyber_spec.py
+       1 # SPDX-FileCopyrightText: Copyright (c) 2026 Soket Labs. All rig
+         hts reserved.
+       2 # SPDX-License-Identifier: Apache-2.0
+       3 """EXAMPLE spec: how the generic spine ingests one particular ca
+         talog.
+       4
+       5 This maps the columns of a cybersecurity taxonomy workbook onto
+         the canonical
+       6 registry. It lives in ``examples/`` on purpose — it is *data abo
+         ut a catalog*,
+     … +25 lines (ctrl+o to expand)
+
+● Update(saravanan/DataDesigner/ext/catalog/compile.py)
+  ⎿  Added 5 lines, removed 5 lines
+      119          spec.map_check(src[spec.check_column].iloc[i] if spec.
+           check_column in src.columns else "", out["engine"].iloc[i])
+      120          for i in range(len(src))
+      121      ]
+      122 -    out["sandbox"] = (                                        
+      123 -        src[spec.sandbox_column].astype(str).str.strip().str.l
+          -ower().isin(("1", "true", "yes", "isolated", "off"))          
+      124 -        if spec.sandbox_column and spec.sandbox_column in src.
+          -columns                                                       
+      125 -        else False                                            
+      126 -    )                                                         
+      122 +    if spec.sandbox_column and spec.sandbox_column in src.colu
+          +mns:                                                          
+      123 +        vals = src[spec.sandbox_column].astype(str).str.strip(
+          +).str.lower()                                                 
+      124 +        out["sandbox"] = vals.isin(("1", "true", "yes", "isola
+          +ted")) | vals.str.startswith("off")                           
+      125 +    else:                                                     
+      126 +        out["sandbox"] = False                                
+      127      out["target_rows"] = _as_int(src, spec.target_column)
+      128      out["collected_rows"] = _as_int(src, spec.collected_column
+           )
+      129 
+
+● Now rewrite the generic runner CLI:
+
+● Write(saravanan/DataDesigner/ext/runner/run.py)
+  ⎿  Added 49 lines, removed 33 lines
+       1  # SPDX-FileCopyrightText: Copyright (c) 2026 Soket Labs. All ri
+          ghts reserved.
+       2  # SPDX-License-Identifier: Apache-2.0
+       3 -"""Soket DataGen runner — drives the whole spine from the CLI. 
+       3 +"""Soket DataGen runner — domain-agnostic CLI for the generatio
+         +n spine.                                                       
+       4 
+       5 -    compile   xlsx -> registry.parquet                         
+       6 -    plan      show routing decisions for a slice of the registr
+         -y                                                              
+       5 +    compile   any catalog (xlsx/csv/parquet/jsonl) -> registry.
+         +parquet                                                        
+       6 +    plan      show routing decisions for the registry (optional
+         +ly filtered)                                                   
+       7      generate  sample -> route -> run engine -> grade -> classif
+          y -> ledger
+       8 
+       9 -Example (runs fully offline with mock env + offline models):   
+      10 -    python -m ext.runner.run compile "Cybersecurity Taxonomy.xl
+         -sx" ext/catalog/registry                                       
+      11 -    python -m ext.runner.run plan --registry ext/catalog/regist
+         -ry.parquet --area SO                                           
+      12 -    python -m ext.runner.run generate --registry ext/catalog/re
+         -gistry.parquet \                                               
+      13 -        --area SO --limit 1 --out ext/out                      
+       9 +Filters are generic: --where COLUMN=VALUE on any registry colum
+         +n (engine, check,                                              
+      10 +or any declared label such as domain / difficulty / category). 
+      11 +                                                               
+      12 +Example (fully offline, mock env + offline models):            
+      13 +    python -m ext.runner.run compile catalog.xlsx ext/catalog/r
+         +egistry                                                        
+      14 +    python -m ext.runner.run plan     --registry ext/catalog/re
+         +gistry.parquet                                                 
+      15 +    python -m ext.runner.run generate --registry ext/catalog/re
+         +gistry.parquet --limit 1 --out ext/out                         
+      16  """
+      17 
+      18  from __future__ import annotations
+     ...
+      22 
+      23  import pandas as pd
+      24 
+      23 -from ext.catalog.compile import compile_workbook, validate     
+      25 +from ext.catalog.compile import compile_catalog, validate      
+      26  from ext.core import ledger as ledger_mod
+      27  from ext.core.classify import Classifier
+      28  from ext.core.router import route
+     ...
+      33  from ext.envs.mock_echo import MockEchoEnv
+      34 
+      35 
+      34 -def _load(registry: str, area: str | None, mode: str | None, ph
+         -ase: str | None) -> pd.DataFrame:                              
+      35 -    df = pd.read_parquet(registry)                             
+      36 -    if area:                                                   
+      37 -        df = df[df["area_code"] == area]                       
+      38 -    if mode:                                                   
+      39 -        df = df[df["mode"] == mode]                            
+      40 -    if phase:                                                  
+      41 -        df = df[df["phase"] == phase]                          
+      36 +def _apply_where(df: pd.DataFrame, where: list[str] | None) -> 
+         +pd.DataFrame:                                                  
+      37 +    for clause in where or []:                                 
+      38 +        col, _, val = clause.partition("=")                    
+      39 +        if col in df.columns:                                  
+      40 +            df = df[df[col].astype(str) == val]                
+      41      return df.reset_index(drop=True)
+      42 
+      43 
+      44 +def _load_spec(dotted: str | None):                            
+      45 +    if not dotted:                                             
+      46 +        return None                                            
+      47 +    module, _, name = dotted.rpartition(".")                   
+      48 +    import importlib                                           
+      49 +                                                               
+      50 +    return getattr(importlib.import_module(module), name)      
+      51 +                                                               
+      52 +                                                               
+      53  def cmd_compile(args: argparse.Namespace) -> None:
+      46 -    df = compile_workbook(args.xlsx)                           
+      54 +    df = compile_catalog(args.catalog, spec=_load_spec(args.spe
+         +c), sheet=args.sheet)                                          
+      55      out = Path(args.out)
+      56      out.parent.mkdir(parents=True, exist_ok=True)
+      57      df.to_parquet(out.with_suffix(".parquet"), index=False)
+      50 -    print(f"compiled {len(df)} subtasks -> {out.with_suffix('.p
+         -arquet')}")                                                    
+      58 +    print(f"compiled {len(df)} task families -> {out.with_suffi
+         +x('.parquet')}")                                               
+      59 +    print("  engines:", df["engine"].value_counts().to_dict()) 
+      60      problems = validate(df)
+      61      print("validation:", "OK" if not problems else problems)
+      62 
+      63 
+      64  def cmd_plan(args: argparse.Namespace) -> None:
+      56 -    df = _load(args.registry, args.area, args.mode, args.phase)
+      65 +    df = _apply_where(pd.read_parquet(args.registry), args.wher
+         +e)                                                             
+      66      counts: dict[tuple, int] = {}
+      67      for r in df.to_dict(orient="records"):
+      59 -        rt = route(r["mode"], r["check"], r["posture"])        
+      68 +        rt = route(r["engine"], r["check"], bool(r.get("sandbox
+         +", False)))                                                    
+      69          key = (rt.engine, rt.grader, rt.sandbox_policy)
+      70          counts[key] = counts.get(key, 0) + 1
+      62 -    print(f"{len(df)} subtasks route as (engine, grader, sandbo
+         -x) -> count:")                                                 
+      71 +    print(f"{len(df)} task families route as (engine, grader, s
+         +andbox) -> count:")                                            
+      72      for key, n in sorted(counts.items(), key=lambda kv: -kv[1])
+          :
+      73          print(f"  {key[0]:>4} | {key[1]:>8} | {key[2]:>9}  -> {
+          n}")
+      74 
+      75 
+      76  def cmd_generate(args: argparse.Namespace) -> None:
+      68 -    df = _load(args.registry, args.area, args.mode, args.phase)
+      69 -    # For a demo slice, force at least one scenario per subtask
+         - if target_rows==0.                                            
+      77 +    registry = pd.read_parquet(args.registry)                  
+      78 +    df = _apply_where(registry, args.where)                    
+      79      if args.limit and (df["target_rows"] == 0).all():
+      80          df = df.assign(target_rows=args.limit)
+      81      env = MockEchoEnv()
+      73 -    classifier = Classifier(pd.read_parquet(args.registry))    
+      74 -    rowmap = df.set_index("address").to_dict(orient="index")   
+      82 +    classifier = Classifier(registry)                          
+      83 +    rowmap = df.set_index("id").to_dict(orient="index")        
+      84 
+      85      trajectories = []
+      77 -    for scenario in expand(df, limit_per_subtask=args.limit):  
+      78 -        r = rowmap[scenario.address]                           
+      79 -        rt = route(r["mode"], r["check"], r["posture"])        
+      86 +    for scenario in expand(df, limit_per_task=args.limit):     
+      87 +        r = rowmap[scenario.id]                                
+      88 +        rt = route(r["engine"], r["check"], bool(r.get("sandbox
+         +", False)))                                                    
+      89          if rt.grader == "expert":
+      90              continue  # human review — not auto-generated
+      91          if rt.engine == "agt":
+     ...
+      103      ledger_mod.write(led, out / "ledger")
+      104      print(f"generated {len(trajectories)} trajectories -> {out
+            / 'trajectories.jsonl'}")
+      105      print(f"accepted (passed): {sum(t.passed for t in trajecto
+           ries)}")
+       97 -    print("ledger by posture:")                               
+       98 -    print(ledger_mod.summarize(led)["posture"].to_string(index
+          -=False))                                                      
+      106 +    views = ledger_mod.summarize(led)                         
+      107 +    first_dim = next((d for d in ("engine", *views) if d in vi
+          +ews), None)                                                   
+      108 +    if first_dim:                                             
+      109 +        print(f"ledger by {first_dim}:")                      
+      110 +        print(views[first_dim].to_string(index=False))        
+      111 
+      112 
+      113  def main() -> None:
+      114      p = argparse.ArgumentParser(prog="soket-datagen")
+      115      sub = p.add_subparsers(required=True)
+      116 
+      105 -    c = sub.add_parser("compile"); c.add_argument("xlsx"); c.a
+          -dd_argument("out"); c.set_defaults(fn=cmd_compile)            
+      117 +    c = sub.add_parser("compile")                             
+      118 +    c.add_argument("catalog"); c.add_argument("out")          
+      119 +    c.add_argument("--spec", help="dotted path to a TaxonomySp
+          +ec, e.g. ext.examples.cyber_spec.CYBER_SPEC")                 
+      120 +    c.add_argument("--sheet"); c.set_defaults(fn=cmd_compile) 
+      121 +                                                              
+      122      for name, fn in (("plan", cmd_plan), ("generate", cmd_gene
+           rate)):
+      123          s = sub.add_parser(name)
+      124          s.add_argument("--registry", required=True)
+      109 -        s.add_argument("--area"); s.add_argument("--mode"); s.
+          -add_argument("--phase")                                       
+      125 +        s.add_argument("--where", action="append", help="filte
+          +r COLUMN=VALUE (repeatable)")                                 
+      126          if name == "generate":
+      127              s.add_argument("--limit", type=int, default=1)
+      128              s.add_argument("--out", default="ext/out")
+
+● Now the seed plugin (generic filter) and the tests:
+
+  Ran 2 shell commands (ctrl+o to expand)
+● Now re-run the full spine two ways — the cyber workbook via its example spec,
+  and a generic inferred catalog — plus the tests:
+
+  Ran 2 shell commands (ctrl+o to expand)
+
+● Cyber workbook still works — now via an example spec, not hardcoded. The
+  821/78/23 split holds. Now prove it's genuinely general with a totally
+  different catalog and no spec (headers inferred):
+
+  Ran 1 shell command (ctrl+o to expand)
+
+● Both paths work: the cyber workbook (via an example spec) and a finance/legal
+  CSV (no spec, headers inferred) — same spine, labels carried through. Now the
+  README, generalized:
+
+● Write(saravanan/DataDesigner/ext/README.md)
+  ⎿  Added 70 lines, removed 47 lines
+       1 -# Soket DataGen — a synthetic-data spine on top of DataDesigner
+       1 +# Soket DataGen — a general synthetic-data spine on top of Data
+         +Designer                                                       
+       2 
+       3 -This `ext/` workspace adds large-scale, multi-modal synthetic-t
+         -race generation                                                
+       4 -to DataDesigner **without touching its core**. Everything here 
+         -is additive:                                                   
+       5 -plugins (entry points), an environment contract, and a thin run
+         -ner. DataDesigner                                              
+       6 -stays the orchestration/config/export spine; `pip uninstall` an
+         -y of this and                                                  
+       7 -DataDesigner is unchanged.                                     
+       3 +This `ext/` workspace adds large-scale synthetic-trace generati
+         +on to DataDesigner                                             
+       4 +**without touching its core**. It is domain-agnostic: give it a
+         + detailed prompt                                               
+       5 +or any tabular catalog (xlsx / csv / parquet / jsonl) and it pr
+         +oduces graded,                                                 
+       6 +captured traces — at millions of rows — across single-turn, mul
+         +ti-turn, and                                                   
+       7 +live-environment agentic tasks. Everything here is additive; `p
+         +ip uninstall`                                                  
+       8 +any of it and DataDesigner is unchanged.                       
+       9 
+       9 -## The idea: one spine, many task families                     
+      10 +## One spine, any domain                                       
+      11 
+      11 -A single pipeline turns an **xlsx catalog or a detailed prompt*
+         -* into graded,                                                 
+      12 -captured traces — at millions of rows — across SGL (single-turn
+         -), MLT                                                         
+      13 -(multi-turn conversation), and AGT (agentic, live-env) tasks.  
+      14 -                                                               
+      12  ```
+      16 -  SEED  →  SAMPLE  →  ROUTE  →  RUN IN ENV  →  GRADE + CAPTURE 
+         -+ CLASSIFY                                                     
+      17 - (xlsx /   (expand    (Mode/     (loop agent     (env.grade / j
+         -udge → trace                                                   
+      18 -  prompt /  to N       Check →    inside the       → stamped w/
+         - 6 taxonomy dims                                               
+      19 -  url list) scenarios) engine)    Gym/env)         → dashboard 
+         -ledger rollup)                                                 
+      13 +  SEED  →  SAMPLE  →  ROUTE  →  RUN      →  GRADE + CAPTURE + C
+         +LASSIFY                                                        
+      14 + (catalog  (expand    (engine    (engine:    (reward + trace, s
+         +tamped with the                                                
+      15 +  or        to N       × grader   sgl/mlt/    catalog's own lab
+         +el dims → ledger)                                              
+      16 +  prompt)   scenarios) from data) agt+env)                     
+      17  ```
+      18 
+      22 -Only **two things** change per new task family:                
+      23 -1. a **seed reader** — what the input is (a taxonomy sheet, a C
+         -WE list, repo URLs);                                           
+      24 -2. an **env adapter** — what the sandbox is and how it's graded
+         -.                                                              
+      19 +**Nothing in the spine knows about any domain.** Only two conce
+         +pts are                                                        
+      20 +hardcoded, because they are universal to every synthetic-data t
+         +ask:                                                           
+      21 
+      26 -Everything else (agent, trace capture, router, curation, ledger
+         -, export) is built once.                                       
+      22 +| Concept | Values | Decides |                                 
+      23 +|---|---|---|                                                  
+      24 +| **Engine** | `sgl` single-turn · `mlt` multi-turn · `agt` age
+         +ntic | how the task is produced |                              
+      25 +| **Check** | `exact` · `rubric` · `execute` · `expert` | how i
+         +t is graded |                                                  
+      26 
+      27 +Everything else about a catalog — its id column, which columns 
+         +form the prompt,                                               
+      28 +and *any number* of label dimensions (domain, difficulty, categ
+         +ory, language,                                                 
+      29 +posture, …) — is **declared at runtime** in a `TaxonomySpec`, o
+         +r inferred from                                                
+      30 +the headers when you give none. Labels are carried onto every t
+         +race and rolled                                                
+      31 +up in the ledger; the engine never branches on them.           
+      32 +                                                               
+      33 +Adding a new domain or task family is therefore just **(1) a sp
+         +ec** (what the                                                 
+      34 +columns mean) and, for live-env tasks, **(2) an env adapter** (
+         +what the sandbox                                               
+      35 +is and how it grades). The agent, trace capture, router, curati
+         +on, ledger, and                                                
+      36 +export are built once.                                         
+      37 +                                                               
+      38  ## Layout
+      39 
+      40  | Path | Role |
+      41  |---|---|
+      32 -| `catalog/schema.py` | the 6 taxonomy dimensions (Posture, Mod
+         -e, Check, Type, Input, Phase) |                                
+      33 -| `catalog/compile.py` | `xlsx → registry.parquet/jsonl` (works
+         - on any catalog by header name) |                              
+      42 +| `catalog/schema.py` | the two universal dimensions + `Taxonom
+         +ySpec` (declarative catalog description) |                     
+      43 +| `catalog/compile.py` | any table → `registry.parquet`; spec-d
+         +riven, or inferred from headers |                              
+      44  | `core/env_contract.py` | `EnvAdapter`: `setup_session / execu
+          te / grade / cleanup` — the one seam |
+      35 -| `core/router.py` | pure fn: `(mode, check, posture) → (engine
+         -, grader, sandbox)` |                                          
+      36 -| `core/sampler.py` | registry subtasks → N concrete `Scenario`
+         -s |                                                            
+      37 -| `core/agent_adapter.py` | run loop (or EchoPolicy) against an
+         - env → `Trajectory` |                                          
+      45 +| `core/router.py` | pure fn: `(engine, check, sandbox?) → (eng
+         +ine, grader, sandbox_policy)` |                                
+      46 +| `core/sampler.py` | registry rows → N `Scenario`s, labels car
+         +ried through |                                                 
+      47 +| `core/agent_adapter.py` | run the agent (loop, or `EchoPolicy
+         +` offline) against an env → `Trajectory` |                     
+      48  | `core/trajectory.py` | unified trace schema + loop-session no
+          rmalizer |
+      39 -| `core/classify.py` | stamp each trace with its 6 dims (exact 
+         -lookup by address) |                                           
+      40 -| `core/ledger.py` | roll captured traces up into the dashboard
+         - counts |                                                      
+      41 -| `engines/{sgl,mlt,agt}.py` | one engine per Mode |           
+      42 -| `envs/mock_echo.py` | in-process env for offline end-to-end t
+         -ests |                                                         
+      43 -| `envs/cwebench.py` | **CWE-bench adapter** (first concrete en
+         -v) |                                                           
+      44 -| `envs/repo_audit.py` | **GitHub URL → build → find vuln → rep
+         -ort → patch** |                                                
+      45 -| `envs/offsec_target.py` | **authorized-lab red-team target** 
+         -(authz-gated, isolated) |                                      
+      46 -| `plugins/dd_taxonomy_seed/` | DataDesigner `SEED_READER` plug
+         -in for the registry |                                          
+      47 -| `runner/run.py` | CLI: `compile | plan | generate` |         
+      49 +| `core/classify.py` | stamp each trace with its catalog label 
+         +dims (exact lookup by id) |                                    
+      50 +| `core/ledger.py` | roll captured traces up by any label dimen
+         +sion |                                                         
+      51 +| `engines/{sgl,mlt,agt}.py` | one engine per Engine value |   
+      52 +| `envs/mock_echo.py` | the generic in-process env for offline 
+         +end-to-end tests |                                             
+      53 +| `plugins/dd_taxonomy_seed/` | DataDesigner `SEED_READER` plug
+         +in for any compiled registry |                                 
+      54 +| `runner/run.py` | CLI: `compile · plan · generate` with gener
+         +ic `--where COL=VAL` filters |                                 
+      55 +| `examples/` | **domain-specific** material, not part of the s
+         +pine (see below) |                                             
+      56 
+      57  ## Run it (fully offline — no cluster, no loop binary)
+      58 
+      59 +Any catalog, no spec — headers are inferred:                   
+      60 +                                                               
+      61  ```bash
+      52 -python -m ext.runner.run compile "Cybersecurity Taxonomy.xlsx" 
+         -ext/catalog/registry                                           
+      62 +python -m ext.runner.run compile catalog.csv ext/catalog/regist
+         +ry                                                             
+      63  python -m ext.runner.run plan     --registry ext/catalog/regist
+          ry.parquet
+      54 -python -m ext.runner.run generate --registry ext/catalog/regist
+         -ry.parquet --area SO --limit 1 --out ext/out                   
+      64 +python -m ext.runner.run generate --registry ext/catalog/regist
+         +ry.parquet --where domain=finance --limit 1                    
+      65  ```
+      66 
+      57 -`plan` on the shipped taxonomy reproduces the sheet's own total
+         -s: 821 SGL, 78                                                 
+      58 -AGT (57 container + 21 isolated), 23 MLT.                      
+      67 +With an explicit spec (e.g. an xlsx whose columns need mapping)
+         +:                                                              
+      68 
+      69 +```bash                                                        
+      70 +python -m ext.runner.run compile data.xlsx ext/catalog/registry
+         + --spec my_pkg.my_spec.SPEC                                    
+      71 +```                                                            
+      72 +                                                               
+      73 +## Examples (domain-specific, swappable)                       
+      74 +                                                               
+      75 +`examples/` shows how *particular* domains plug in. None of it 
+         +is required by                                                 
+      76 +the spine; each is a template you copy for your own domain.    
+      77 +                                                               
+      78 +- `examples/cyber_spec.py` — a `TaxonomySpec` mapping a cyberse
+         +curity taxonomy                                                
+      79 +  workbook's columns onto the registry (the sample catalog that
+         + prompted this).                                               
+      80 +- `examples/envs/cwebench.py` — a CWE list → per-task code cont
+         +ainer (fix + verify).                                          
+      81 +- `examples/envs/repo_audit.py` — GitHub URL → build → find vul
+         +n → report → patch.                                            
+      82 +- `examples/envs/offsec_target.py` — authorized-lab red-team ta
+         +rget (authz-gated, isolated).                                  
+      83 +                                                               
+      84  ## Integration seams (Phase 1 — real runs)
+      85 
+      62 -These are the only places the cluster/loop plug in; the contrac
+         -t around them is done:                                         
+      63 -- `core/agent_adapter.LoopPolicy` — shell out to `loop --print`
+         -; `make build-loop` produces the binary + `agent.sqsh`.        
+      64 -- `envs/*.execute` — forward tool calls into the container (`po
+         -dman`); bind loop's tools here.                                
+      65 -- `envs/*.grade` — run the benchmark verifier → tiered reward. 
+      66 -- `engines/sgl.run_sgl(model_fn=...)` — pass a DataDesigner/GLM
+         - model call for real single-turn generation.                   
+      86 +The contract is done; these are the only places the cluster/loo
+         +p plug in:                                                     
+      87 +- `core/agent_adapter.LoopPolicy` — shell out to `loop --print`
+         +; `make build-loop` yields the binary + `agent.sqsh`.          
+      88 +- `EnvAdapter.execute` — forward tool calls into the container;
+         + bind the agent's tools here.                                  
+      89 +- `EnvAdapter.grade` — run the task's verifier → reward.       
+      90 +- `engines/sgl.run_sgl(model_fn=…)` — pass a DataDesigner / mod
+         +el call for real single-turn generation.                       
+      91 
+      92  ## Safety
+      93 
+      70 -Offensive adapters (`offsec_target`, OFF posture) set `requires
+         -_authorization=True`;                                          
+      71 -the runner refuses to launch them without an engagement id, the
+         - router forces an                                              
+      72 -`isolated` (no-egress) sandbox, and targets are curated lab ima
+         -ges only — never                                               
+      73 -third-party production systems. All of this is for authorized, 
+         -sandboxed                                                      
+      74 -defensive-training data generation.                            
+      94 +Env adapters that need network isolation set `requires_authoriz
+         +ation=True`; the                                               
+      95 +runner refuses to launch them without an authorization token, a
+         +nd the router                                                  
+      96 +forces an `isolated` (no-egress) sandbox whenever a catalog fla
+         +gs a task that                                                 
+      97 +way. This is for authorized, sandboxed data generation.        
+
+● Now update the artifact to reflect the general pipeline (cyber + finance as
+  mere examples). Rewriting its content, keeping the design:
+
+  Made 1 scratchpad edit +190 (ctrl+o to expand)
+
+● Artifact("soket-datagen-workflow.html")
+  ⎿  Updated ⧉ https://claude.ai/artifact/BQadc82RkNAhcMb8DzQirx
+
+● Done. I pulled the cybersecurity assumptions out of the spine entirely — it's
+  now a general synthetic-data pipeline, with the cyber workbook demoted to one
+  example among others.
+
+  What changed
+
+  Nothing domain-specific is hardcoded anymore. Only two concepts remain baked
+  in, because they're universal to any synthetic-data task:
+  - Engine — sgl (single-turn) · mlt (multi-turn) · agt (agentic)
+  - Check — exact · rubric · execute · expert
+
+  Everything else a catalog carries — id, prompt columns, and any number of
+  label dimensions (domain, difficulty, category, posture, language…) — is now
+  declared at runtime in a TaxonomySpec (ext/catalog/schema.py), or inferred
+  from the headers when you give none. Labels are carried onto every trace and
+  rolled up in the ledger; the router never looks at them.
+
+  The cyber material moved out of the core:
+  - catalog/schema.py — the cyber enums (DEF/OFF, the 14 action types, 10 input
+    types) are gone; replaced by the declarative TaxonomySpec.
+  - compile.py — no longer hardcodes cyber headers or CYB/ prefixes; reads any
+    xlsx/csv/parquet/jsonl, spec-driven or header-inferred.
+  - router.py — routes purely on (engine, check) + a generic isolation flag; no
+    "posture".
+  - The three domain envs → ext/examples/envs/; the cyber column mapping →
+    ext/examples/cyber_spec.py. The spine keeps only the generic mock_echo env.
+  - Runner filters are now generic: --where COLUMN=VALUE on any registry column.
+
+  Proof it's general
+
+  Ran two unrelated catalogs through the same unchanged spine, offline:
+  - A) the 922-row cyber xlsx via an example spec → {sgl: 821, agt: 78, mlt: 23}
+  - B) a finance/legal CSV with no spec (headers inferred) → routed across all
+    three engines, filtered by the domain label, labels (domain, difficulty)
+    carried onto each trace
+
+  9/9 tests pass, including one that maps an arbitrary catalog and one that
+  infers a spec with zero cyber knowledge.
+
+  Artifact
+
+  Updated in place — ⧉ https://claude.ai/artifact/BQadc82RkNAhcMb8DzQirx now
+  frames it as a general stack ("any xlsx / csv / jsonl / prompt", "taxonomy is
+  declared, not coded"), with cyber/finance shown only as example catalogs.
+  Still private to you.
+
+  Everything's on branch feat/soket-datagen-spine, uncommitted. Want me to
+  commit it, or add a generic artifact-synthesis step (the Input-type →
+  synthesized-document generation) that any domain can use?
+
+[Image #1]
+
+❯ create a pipeline workflow like this in the artifact and repo structure as
+  well
+
+● Nice reference — a clean serpentine flow. I'll add a FineWeb-style pipeline
+  diagram and a repo-structure graph to the artifact, and drop a matching
+  ARCHITECTURE.md in the repo. First the CSS for the diagram and tree:
+
+  Made 1 scratchpad edit +17 -2 (ctrl+o to expand)
+
+● Now replace the stage-rail with the serpentine SVG pipeline:
+
+  Made 2 scratchpad edits +45 -12 (ctrl+o to expand)
+
+● Now add the repo-structure graph section (before the integration seams):
+
+  Made 1 scratchpad edit +20 -2 (ctrl+o to expand)
+
+● Artifact("soket-datagen-workflow.html")
+  ⎿  Updated ⧉ https://claude.ai/artifact/BQadc82RkNAhcMb8DzQirx
+
+● Now the matching diagrams in the repo as ext/ARCHITECTURE.md (GitHub-rendered
+  mermaid + the tree):
+
+● Write(saravanan/DataDesigner/ext/ARCHITECTURE.md)
+  ⎿  Wrote 66 lines to saravanan/DataDesigner/ext/ARCHITECTURE.md
+       1 <!--
+       2 SPDX-FileCopyrightText: Copyright (c) 2026 Soket Labs. All right
+         s reserved.
+       3 SPDX-License-Identifier: Apache-2.0
+       4 -->
+       5 # Soket DataGen — architecture
+       6
+       7 A general synthetic-data spine on top of DataDesigner. One pipel
+         ine turns a
+       8 prompt or any tabular catalog into graded, captured traces acros
+     … +59 lines (~3 KB) (ctrl+o to expand)
+
+● Both diagrams are in place. Quick confirmation of what landed:
+
+  Ran 1 shell command (ctrl+o to expand)
+
+● Both deliverables are done.
+
+  Artifact — updated (Version 3)
+
+  ⧉ https://claude.ai/artifact/BQadc82RkNAhcMb8DzQirx
+
+  - FineWeb-style pipeline diagram — a clean serpentine SVG flowing top row
+    left→right (01 Seed → 02 Compile → 03 Sample → 04 Route), down, then bottom
+    row right→left (05 Run → 06 Grade → 07 Capture → 08 Classify), with the same
+    boxes-and-arrows look as your reference. Theme-aware, scales on mobile.
+  - Repo structure graph — a labelled tree of ext/ with a one-line role per
+    directory and the one-way import direction noted.
+
+  Repo — matching ext/ARCHITECTURE.md
+
+  The same two diagrams for GitHub: a mermaid flowchart of the 8-stage pipeline
+  (renders natively on GitHub) + the repo tree, plus the routing table and the
+  "two front doors, one spine" note. So the diagrams live in both the artifact
+  and the repo.
+
+  Everything is still on branch feat/soket-datagen-spine, uncommitted. Want me
+  to commit the whole ext/ spine (code + README + ARCHITECTURE), or adjust the
+  diagram first?
+
+❯ now the pipeline will do all kinds of data generation right?
+
+● Structurally, yes — but let me be precise so you're not surprised later,
+  because "will do" and "does today" are different.
+
+  What the shape covers — genuinely broad
+
+  Any task that reduces to (produce × grade × label) fits, and that's most
+  text/agent data:
+
+  - Single-turn (sgl) — Q&A, classification, extraction, summarization,
+    rewriting, code, structured output, writing. Graded exact or by
+    rubric/judge.
+  - Multi-turn (mlt) — conversations, interviews, multi-persona dialogue.
+  - Agentic (agt) — tool-using episodes in a live environment: solve, build,
+    patch, audit, attack. Graded by execution.
+  - Any domain — cyber, finance, legal, support, SRE… because the taxonomy is
+    declared, not coded.
+
+  Two front doors: a detailed prompt, or any catalog (xlsx/csv/jsonl). That part
+  is real and running.
+
+  What it does not do
+
+  - It generates text and agent-trace data (rows, conversations, trajectories).
+    It is not an image/audio/video generator, and not a general ETL tool.
+    Multimodal artifacts can be attached as inputs, but the output is
+    text/traces.
+  - "All kinds" still needs you to supply three things per new capability: a
+    model endpoint (for real sgl/mlt), an env adapter (for agt live tasks), and
+    a grader.
+
+  The honest status today
+
+  The spine is general and done — catalog → sample → route → classify → ledger,
+  lifecycle, and the lifecycle of any env adapter. But the generators themselves
+  are still seams:
+
+  ┌────────┬────────────────────┬───────────────────────────────────────────┐
+  │ Engine │       Today        │              To make it real              │
+  ├────────┼────────────────────┼───────────────────────────────────────────┤
+  │ sgl    │ offline stub       │ pass model_fn= a DataDesigner/GLM call    │
+  │        │ response           │                                           │
+  ├────────┼────────────────────┼───────────────────────────────────────────┤
+  │ mlt    │ scripted 2-turn    │ wire loop personas                        │
+  ├────────┼────────────────────┼───────────────────────────────────────────┤
+  │ agt    │ EchoPolicy + mock  │ build loop binary + a real env adapter +  │
+  │        │ env                │ verifier                                  │
+  └────────┴────────────────────┴───────────────────────────────────────────┘
+
+  So: the pipeline is built to do all these kinds, and proves the
+  routing/capture/ledger end-to-end offline — but it isn't producing real
+  model/agent data until those three seams are filled. The first real one
+  (wiring sgl to your GLM endpoint) is small; the agt path is the bigger lift
+  (loop + containers).
+
+  Want me to wire the sgl engine to your GLM endpoint now, so one real kind of
+  generation runs top to bottom?
+
+❯ how to login with github
+
+● You'd use the gh CLI. Let me check its current state:
+
+  Ran 1 shell command (ctrl+o to expand)
+
+● gh isn't installed here, and GitHub login is an interactive step I can't
+  complete for you in this session (it needs a browser or a token you paste).
+  Here are the three ways, easiest first.
+
+  Check what you already have
+
+  Ran 1 shell command (ctrl+o to expand)
+
+● You already have an SSH key (id_ecdsa.pub) and your remote is HTTPS with no
+  saved credentials. The cleanest path is SSH. Let me test whether your key is
+  already linked to GitHub:
+
+  Read 1 file, ran 1 shell command (ctrl+o to expand)
+● The SSH test produced no response (likely network/host-key prompt). No matter
+  — here's how to log in. Pick one.
+
+  Option A — SSH (recommended; you already have a key)
+
+  Your public key is at ~/.ssh/id_ecdsa.pub. Add it to GitHub once, then switch
+  the remote to SSH.
+
+  1. Copy your public key:
+  cat ~/.ssh/id_ecdsa.pub
+  2. In a browser: GitHub → Settings → SSH and GPG keys → New SSH key, paste it,
+     save.
+     (Direct link: https://github.com/settings/ssh/new)
+  3. Point your repo at SSH and test:
+  cd /projects/data/datasets/code_data/saravanan/DataDesigner
+  git remote set-url origin git@github.com:saravanan-soket/DataDesigner.git
+  ssh -T git@github.com    # should say: "Hi saravanan-soket! You've
+  successfully authenticated"
+
+  Option B — HTTPS with a Personal Access Token (no key setup)
+
+  1. Create a token: GitHub → Settings → Developer settings → Personal access
+     tokens → Fine-grained tokens, give it Contents: Read and write on the
+     DataDesigner repo. (https://github.com/settings/tokens)
+  2. Save it so git reuses it:
+  git config --global credential.helper store
+  3. On your next git push, enter your username and paste the token as the
+     password (not your account password). It's then remembered.
+
+  Option C — gh CLI (not installed here)
+
+  If you want gh, install then gh auth login (pick GitHub.com → HTTPS → login
+  via browser or paste a token). Install needs sudo:
+  sudo apt install gh    # or see cli.github.com
+  gh auth login
+
+  One thing to set regardless — your commit identity
+
+  user.name/user.email are currently empty, so set them before committing:
+  git config --global user.name "saravanan-soket"
+  git config --global user.email "you@example.com"
+
+  Once you've done Option A or B, tell me and I'll commit the ext/ spine and
+  push feat/soket-datagen-spine to your fork (and open a PR if you want). I
+  can't do the login step itself — it needs your browser/token.
+
+● Background command "Test GitHub SSH authentication" completed (exit code 0)
+
+  Read 1 file (ctrl+o to expand)
+
+● The SSH test timed out — port 22 is blocked on this machine (connect to host
+  github.com port 22: Connection timed out). So plain SSH (Option A) won't work
+  from here. Two ways around it:
+
+  Best bet — Option B, HTTPS token (uses port 443, which is open)
+
+  This is the one most likely to work given the firewall:
+  1. Create a fine-grained token with Contents: Read and write on DataDesigner:
+     https://github.com/settings/tokens
+  2.
+  git config --global credential.helper store
+  git config --global user.name "saravanan-soket"
+  git config --global user.email "you@example.com"
+  3. On the next push, paste the token as the password. Git remembers it.
+
+  If you prefer SSH keys — route SSH over port 443
+
+  GitHub serves SSH on 443 via ssh.github.com. Add this to ~/.ssh/config:
+  Host github.com
+    HostName ssh.github.com
+    Port 443
+    User git
+  Then add ~/.ssh/id_ecdsa.pub to https://github.com/settings/ssh/new, switch
+  the remote to SSH, and test:
+  git remote set-url origin git@github.com:saravanan-soket/DataDesigner.git
+  ssh -T git@github.com
+
+  I'd go with Option B — it's less setup and avoids the blocked port entirely.
+  Once you've added the token, say the word and I'll commit the ext/ spine and
+  push feat/soket-datagen-spine. Quick check: should the push target your fork
+  saravanan-soket/DataDesigner, or do you also want a PR opened against it?
