@@ -6,8 +6,8 @@ from __future__ import annotations
 
 from data_designer.plugins.plugin import Plugin, PluginType
 
-plugin = Plugin(
-    config_qualified_name="data_designer_taxonomy_seed.config.CatalogSeedSource",
-    impl_qualified_name="data_designer_taxonomy_seed.impl.CatalogSeedReader",
+catalog_seed_plugin = Plugin(
+    config_qualified_name="data_designer.integrations.catalog_seed.config.CatalogSeedSource",
+    impl_qualified_name="data_designer.integrations.catalog_seed.impl.CatalogSeedReader",
     plugin_type=PluginType.SEED_READER,
 )
