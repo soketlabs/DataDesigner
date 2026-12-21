@@ -18,6 +18,7 @@ Example (fully offline, mock env + offline models):
 from __future__ import annotations
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 
 import pandas as pd
@@ -25,9 +26,11 @@ import pandas as pd
 from ext.catalog.compile import compile_catalog, validate
 from ext.core import ledger as ledger_mod
 from ext.core.classify import Classifier
+from ext.core.prompt_synthesis import DEFAULT_SYSTEM
 from ext.core.router import route
 from ext.core.sampler import expand
 from ext.engines.agt import run_agt
+from ext.engines.glm_model import make_glm_model_fn
 from ext.engines.mlt import run_mlt
 from ext.engines.sgl import run_sgl
 from ext.envs.mock_echo import MockEchoEnv
@@ -82,19 +85,45 @@ def cmd_generate(args: argparse.Namespace) -> None:
     classifier = Classifier(registry)
     rowmap = df.set_index("id").to_dict(orient="index")
 
-    trajectories = []
-    for scenario in expand(df, limit_per_task=args.limit):
+    # SGL model: offline stub (default) or a live OpenAI-compatible endpoint (GLM).
+    sgl_model_fn = None
+    if getattr(args, "sgl_model", "offline") == "glm":
+        sgl_model_fn = make_glm_model_fn(
+            endpoint=args.sgl_endpoint, model=args.sgl_model_name, system=DEFAULT_SYSTEM
+        )
+
+    def _run_one(scenario):
+        """Route and run a single scenario end to end, returning a labeled trajectory."""
         r = rowmap[scenario.id]
         rt = route(r["engine"], r["check"], bool(r.get("sandbox", False)))
         if rt.grader == "expert":
-            continue  # human review — not auto-generated
+            return None  # human review — not auto-generated
         if rt.engine == "agt":
             traj = run_agt(scenario, env, authorization="demo-engagement")
         elif rt.engine == "mlt":
             traj = run_mlt(scenario)
         else:
-            traj = run_sgl(scenario, grader=rt.grader)
-        trajectories.append(classifier.label(traj))
+            traj = run_sgl(scenario, grader=rt.grader, model_fn=sgl_model_fn)
+        return classifier.label(traj)
+
+    scenarios = list(expand(df, limit_per_task=args.limit))
+    trajectories = []
+    concurrency = max(1, int(getattr(args, "concurrency", 1)))
+    if concurrency == 1:
+        for scenario in scenarios:
+            traj = _run_one(scenario)
+            if traj is not None:
+                trajectories.append(traj)
+    else:
+        # Engine calls (esp. live SGL over HTTP) are I/O-bound; run them in parallel.
+        with ThreadPoolExecutor(max_workers=concurrency) as pool:
+            futures = [pool.submit(_run_one, s) for s in scenarios]
+            for i, fut in enumerate(as_completed(futures), 1):
+                traj = fut.result()
+                if traj is not None:
+                    trajectories.append(traj)
+                if i % 25 == 0 or i == len(futures):
+                    print(f"  ... {i}/{len(futures)} scenarios done", flush=True)
 
     out = Path(args.out)
     out.mkdir(parents=True, exist_ok=True)
@@ -126,6 +155,14 @@ def main() -> None:
         if name == "generate":
             s.add_argument("--limit", type=int, default=1)
             s.add_argument("--out", default="ext/out")
+            s.add_argument("--sgl-model", choices=["offline", "glm"], default="offline",
+                           help="SGL generation backend: 'offline' stub (default) or live 'glm' endpoint")
+            s.add_argument("--sgl-endpoint", default=None,
+                           help="OpenAI-compatible base URL (default: $GLM_ENDPOINT)")
+            s.add_argument("--sgl-model-name", default=None,
+                           help="model name at the endpoint (default: $GLM_MODEL, e.g. GLM-5.3)")
+            s.add_argument("--concurrency", type=int, default=1,
+                           help="parallel in-flight engine calls (I/O-bound; try 4-16 for a live endpoint)")
         s.set_defaults(fn=fn)
 
     args = p.parse_args()
