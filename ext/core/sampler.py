@@ -21,6 +21,7 @@ import pandas as pd
 from ext.catalog.compile import REGISTRY_COLUMNS
 from ext.core.agent_adapter import new_scenario_id
 from ext.core.env_contract import Scenario
+from ext.core.prompt_synthesis import synthesize
 
 
 def label_columns(registry: pd.DataFrame) -> list[str]:
@@ -36,8 +37,9 @@ def expand(registry: pd.DataFrame, limit_per_task: int | None = None) -> Iterato
             yield Scenario(
                 id=str(row["id"]),
                 scenario_id=new_scenario_id(),
-                prompt=f"{row['prompt']}\n\n(variant #{variant})",
+                prompt=synthesize(row, variant, labels),
                 sandbox_isolated=bool(row.get("sandbox", False)),
                 labels={k: row.get(k, "") for k in labels},
+                inputs={"synthesis": "self-contained", "seed_prompt": str(row.get("prompt", ""))},
                 meta={"variant": variant, "engine": row.get("engine"), "check": row.get("check")},
             )
