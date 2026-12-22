@@ -43,13 +43,13 @@ from ext.core.dedup import mark_near_duplicates
 from ext.core.facets import load_facets
 from ext.core.prompt_synthesis import DEFAULT_SYSTEM
 from ext.core.router import route
-from ext.core.rubric import JUDGE_SYSTEM, apply_grade, grade_rubric
+from ext.core.rubric import JUDGE_SYSTEM, apply_grade, grade_conversation, grade_rubric
 from ext.core.sampler import expand, plan_targets, shard_of
 from ext.core.task_gen import PROPOSER_SYSTEM
 from ext.core.trajectory import Trajectory
 from ext.engines.agt import run_agt
-from ext.engines.llm_model import ModelConfigError, make_llm_model_fn
-from ext.engines.mlt import run_mlt
+from ext.engines.llm_model import ModelConfigError, make_llm_chat_fn, make_llm_model_fn
+from ext.engines.mlt import run_mlt, transcript_text
 from ext.engines.sgl import run_sgl
 from ext.envs.mock_echo import MockEchoEnv
 from ext.envs.patch_env import PatchTaskEnv
@@ -144,6 +144,9 @@ def _run_config(args: argparse.Namespace, facet_spec: dict) -> dict:
         "agent": args.agent,
         "agent_model": os.environ.get("LLM_MODEL", "") if args.agent == "loop" else "",
         "agent_timeout": args.agent_timeout if args.agent == "loop" else None,
+        "mlt_model": args.mlt_model,
+        "mlt_max_turns": args.mlt_max_turns if args.mlt_model == "llm" else None,
+        "user_model_name": (args.user_model_name or model_name) if args.mlt_model == "llm" else "",
     }
 
 
@@ -272,6 +275,17 @@ def cmd_generate(args: argparse.Namespace) -> None:
             endpoint=args.sgl_endpoint, model=args.sgl_model_name, system=DEFAULT_SYSTEM
         )
 
+    # MLT: offline placeholder (default) or a live conversation between the assistant
+    # model and an LLM-simulated user (optionally a different model).
+    mlt_assistant_fn = mlt_user_fn = None
+    if getattr(args, "mlt_model", "offline") == "llm":
+        mlt_assistant_fn = make_llm_chat_fn(endpoint=args.sgl_endpoint, model=args.sgl_model_name)
+        mlt_user_fn = make_llm_chat_fn(
+            endpoint=args.user_endpoint or args.sgl_endpoint,
+            model=args.user_model_name or args.sgl_model_name,
+            temperature=0.9,
+        )
+
     # Rubric judge: off (default, non-empty = pass) or a live LLM judge.
     judge_fn = None
     if getattr(args, "judge_model", "none") == "llm":
@@ -307,11 +321,21 @@ def cmd_generate(args: argparse.Namespace) -> None:
                 traj.meta["stub"] = True
             return classifier.label(traj)
         if rt.engine == "mlt":
-            # Multi-turn is still a placeholder (canned dialogue): never training data.
-            traj = run_mlt(scenario)
-            traj.passed, traj.reward, traj.tier = False, 0.0, "stub"
-            traj.meta["stub"] = True
+            if mlt_assistant_fn is None:
+                # Offline placeholder (canned dialogue): never training data.
+                traj = run_mlt(scenario)
+                traj.passed, traj.reward, traj.tier = False, 0.0, "stub"
+                traj.meta["stub"] = True
+                traj.meta["facets"] = scenario.inputs.get("facets", {})
+                return classifier.label(traj)
+            traj = run_mlt(scenario, mlt_assistant_fn, mlt_user_fn, max_turns=args.mlt_max_turns,
+                           retry_truncated=args.retry_truncated)
             traj.meta["facets"] = scenario.inputs.get("facets", {})
+            if judge_fn is not None and rt.grader == "rubric" and traj.passed:
+                grade = grade_conversation(
+                    traj, traj.meta["brief"], transcript_text(traj.turns), judge_fn, threshold=args.pass_threshold
+                )
+                traj = apply_grade(traj, grade)
             return classifier.label(traj)
         else:
             traj = run_sgl(
@@ -480,6 +504,13 @@ def main() -> None:
                            help="run only shard i of N, as 'i/N' (0-based); e.g. a Slurm array index")
             s.add_argument("--fresh", action="store_true",
                            help="discard this shard's existing checkpoint instead of resuming")
+            s.add_argument("--mlt-model", choices=["offline", "llm"], default="offline",
+                           help="multi-turn rows: 'offline' placeholder (default) or live 'llm' conversations")
+            s.add_argument("--mlt-max-turns", type=int, default=6, help="max assistant turns per conversation")
+            s.add_argument("--user-endpoint", default=None,
+                           help="simulated-user LLM base URL (default: same as the assistant)")
+            s.add_argument("--user-model-name", default=None,
+                           help="simulated-user model (default: same as the assistant)")
             s.add_argument("--agent", choices=["echo", "loop"], default="echo",
                            help="agentic rows: 'echo' scripted placeholder (default) or the real 'loop' agent")
             s.add_argument("--loop-bin", default=None, help="path to the loop binary (default: $LOOP_BIN)")

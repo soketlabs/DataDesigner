@@ -51,7 +51,7 @@ class ModelCallError(RuntimeError):
     """Raised when the model endpoint cannot be reached or returns an error."""
 
 
-def make_llm_model_fn(
+def make_llm_chat_fn(
     *,
     endpoint: str | None = None,
     model: str | None = None,
@@ -68,9 +68,10 @@ def make_llm_model_fn(
     retries: int = 2,
     backoff: float = 5.0,
 ):
-    """Build a ``prompt -> ModelResult`` callable for the SGL engine.
+    """Build a ``messages -> ModelResult`` callable (multi-turn chat).
 
-    The returned function is the ``model_fn`` that ``run_sgl`` consumes.
+    ``messages`` is an OpenAI-style list of ``{"role", "content"}``. If ``system`` is
+    set and the list does not start with a system message, it is prepended.
     """
 
     endpoint = endpoint or os.environ.get(ENV_ENDPOINT, "")
@@ -84,14 +85,13 @@ def make_llm_model_fn(
     url = f"{base}/chat/completions"
     key = api_key or os.environ.get(ENV_API_KEY, "EMPTY")
 
-    def _call(prompt: str) -> ModelResult:
-        messages: list[dict[str, str]] = []
-        if system:
-            messages.append({"role": "system", "content": system})
-        messages.append({"role": "user", "content": prompt})
+    def _chat(messages: list[dict[str, str]]) -> ModelResult:
+        msgs = list(messages)
+        if system and not (msgs and msgs[0].get("role") == "system"):
+            msgs.insert(0, {"role": "system", "content": system})
         payload = {
             "model": model,
-            "messages": messages,
+            "messages": msgs,
             "temperature": temperature,
             "top_p": top_p,
             "max_tokens": max_tokens,
@@ -131,5 +131,18 @@ def make_llm_model_fn(
             finish_reason=choice.get("finish_reason") or "",
             raw=body,
         )
+
+    return _chat
+
+
+def make_llm_model_fn(**kwargs):
+    """Build a ``prompt -> ModelResult`` callable (single turn) for the SGL engine.
+
+    Same arguments as ``make_llm_chat_fn``; the prompt is sent as one user message.
+    """
+    chat = make_llm_chat_fn(**kwargs)
+
+    def _call(prompt: str) -> ModelResult:
+        return chat([{"role": "user", "content": prompt}])
 
     return _call

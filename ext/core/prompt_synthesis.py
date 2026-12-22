@@ -81,7 +81,8 @@ def _facet_block(facets: dict[str, str] | None) -> str:
     lines = "\n".join(f"- {k}: {v}" for k, v in facets.items())
     return (
         "\nScenario specifics (build the input and the answer around these; they must be "
-        f"visible in the example):\n{lines}\n"
+        "visible in the example -- but if the objective names a specific country, institution, "
+        f"regulation or product, keep it; the objective takes precedence):\n{lines}\n"
     )
 
 
