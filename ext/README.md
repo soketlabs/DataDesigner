@@ -56,6 +56,9 @@ export are built once.
 
 ## Run it (fully offline — no cluster, no loop binary)
 
+`registry.parquet` is a build artifact and is not committed; always produce it
+with `compile` first.
+
 Any catalog, no spec — headers are inferred:
 
 ```bash
