@@ -55,3 +55,24 @@ def test_empty_answer_fails_without_calling_judge():
 def test_judge_error_is_a_failed_grade_not_a_crash():
     g = grade_rubric(_traj("answer"), "task", lambda p: ModelResult(content="not json at all"))
     assert not g.passed and g.tier == "judge_error"
+
+
+def test_sgl_generation_error_is_a_failed_trajectory_not_a_crash():
+    from ext.core.env_contract import Scenario
+    from ext.engines.glm_model import ModelCallError
+    from ext.engines.sgl import run_sgl
+
+    def down(prompt):
+        raise ModelCallError("timed out")
+
+    t = run_sgl(Scenario(id="T.1", scenario_id="s1", prompt="p"), model_fn=down)
+    assert not t.passed and t.tier == "gen_error" and "timed out" in t.meta["error"]
+
+
+def test_truncated_answer_is_rejected():
+    from ext.core.env_contract import Scenario
+    from ext.engines.sgl import run_sgl
+
+    cut = lambda p: ModelResult(content="INPUT: partial log ...", finish_reason="length")
+    t = run_sgl(Scenario(id="T.1", scenario_id="s1", prompt="p"), model_fn=cut)
+    assert not t.passed and t.tier == "truncated"
