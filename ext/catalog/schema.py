@@ -53,7 +53,7 @@ DEFAULT_CHECK_MAP = {
 }
 
 # Reserved registry columns the engine relies on. Everything else is a label.
-RESERVED_COLUMNS = {"id", "prompt", "engine", "check", "sandbox", "target_rows", "collected_rows"}
+RESERVED_COLUMNS = {"id", "prompt", "engine", "check", "sandbox", "env", "target_rows", "collected_rows"}
 
 
 @dataclass
@@ -71,6 +71,9 @@ class TaxonomySpec:
         target_column / collected_column: volume + ledger columns.
         sandbox_column: optional column flagging a task that needs an isolated
             (no-egress) sandbox; purely generic, no domain meaning.
+        env_column: optional column naming the environment that runs an agentic
+            task, as ``adapter[:argument]`` (e.g. ``patch:c-stack-overflow``).
+            Empty means no real environment (placeholder path).
         engine_map / check_map: catalog-value -> canonical-code lookups.
         default_engine / default_check: used when a column/value is missing.
     """
@@ -83,6 +86,7 @@ class TaxonomySpec:
     target_column: str = "target_rows"
     collected_column: str = "collected_rows"
     sandbox_column: str | None = None
+    env_column: str | None = None
     engine_map: dict[str, str] = field(default_factory=lambda: dict(DEFAULT_ENGINE_MAP))
     check_map: dict[str, str] = field(default_factory=lambda: dict(DEFAULT_CHECK_MAP))
     default_engine: str = "sgl"

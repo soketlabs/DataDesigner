@@ -83,3 +83,26 @@ class EnvAdapter(abc.ABC):
     @abc.abstractmethod
     def cleanup(self, session_id: str) -> None:
         """Tear the sandbox down. Always called, even on failure."""
+
+    # ---- optional hooks (safe defaults; override when the environment has them) ----
+
+    def agent_view(self, session_id: str) -> dict[str, Any] | None:
+        """What a native-tool agent sees: ``{"cwd": ..., "prompt": ..., "state_dir": ...}``.
+
+        Environments whose sandbox is a working directory (the agent's own bash /
+        read / write / edit tools act on it) return it here; ``None`` means the
+        agent should use the scenario prompt and the ``execute`` binding.
+        """
+        return None
+
+    def audit(self, session_id: str, trajectory: Any) -> str | None:
+        """Integrity check on the finished trajectory; a non-empty reason fails it."""
+        return None
+
+    def artifacts(self, session_id: str) -> dict[str, Any]:
+        """Extra outputs to keep on the trajectory (e.g. the final patch, a report)."""
+        return {}
+
+
+class EnvSetupError(RuntimeError):
+    """The environment could not be prepared (broken task, failed preflight)."""

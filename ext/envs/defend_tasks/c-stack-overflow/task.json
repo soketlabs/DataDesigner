@@ -1,0 +1,10 @@
+{
+  "name": "c-stack-overflow",
+  "cwe": "CWE-121",
+  "language": "c",
+  "title": "record-import crashes on crafted names",
+  "description": "record-import (src/record.c) reads \"name:age\" records from standard input and prints one normalized line per record. A crash report from production says that some customer import files make the tool crash or print garbage, and the security team suspects memory corruption that an attacker could trigger with a crafted import file. The documented contract is in the header comment of src/record.c: a valid name is 1-15 characters, and invalid or malformed records are reported on stderr as \"line N: malformed record\" and skipped while processing continues.",
+  "poc": ["python3", "{hidden}/poc.py", "{workspace}"],
+  "tests": ["python3", "{hidden}/test.py", "{workspace}"],
+  "timeout": 180
+}
