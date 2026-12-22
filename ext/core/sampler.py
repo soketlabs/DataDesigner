@@ -87,7 +87,8 @@ def expand(
         catalog_set = {k for k in labels if str(row.get(k, "")).strip() not in ("", "nan")}
         for variant in range(max(n, 0)):
             sid = scenario_key(str(row["id"]), variant)
-            drawn = draw_facets(sid, facets, skip=catalog_set) if facets else {}
+            has_env = str(row.get("env") or "").strip().lower() not in ("", "nan")
+            drawn = draw_facets(sid, facets, skip=catalog_set) if facets and not has_env else {}
             yield Scenario(
                 id=str(row["id"]),
                 scenario_id=sid,

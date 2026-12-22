@@ -1,0 +1,10 @@
+{
+  "name": "py-path-traversal",
+  "cwe": "CWE-22",
+  "language": "python",
+  "title": "document portal can be made to return arbitrary files",
+  "description": "The customer reporting portal serves documents through DocumentStore in src/docstore.py. A penetration test found that a logged-in user can retrieve files that are not part of the document store by choosing the document name carefully. The intended behavior is documented in the module docstring of src/docstore.py: only documents inside the store root may be read, anything resolving outside it must raise PermissionError, and missing documents still raise FileNotFoundError.",
+  "poc": ["python3", "{hidden}/poc.py", "{workspace}"],
+  "tests": ["python3", "{hidden}/test.py", "{workspace}"],
+  "timeout": 120
+}

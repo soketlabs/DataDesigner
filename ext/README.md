@@ -119,6 +119,49 @@ python -m ext.runner.run accept-tasks --registry ext/catalog/registry.parquet \
   --proposals ext/out/proposals/proposals.csv --out ext/catalog/registry_v2
 ```
 
+## Agentic: real defend episodes
+
+A catalog row can name the environment that runs it in an `env` column
+(`adapter:argument`). Today: `patch:<task>` — `envs/patch_env.py` runs a
+**defend task** from `envs/defend_tasks/<task>/`:
+
+- `src/` is copied into a fresh workspace (the only thing the agent sees);
+  `hidden/poc.py` (exploit) and `hidden/test.py` (behavior) grade the result;
+  `reference/` holds a known-good fix used only by the self-tests.
+- Preflight: the exploit must reproduce on the pristine copy, or the task is
+  reported as `env_error`.
+- Grades: `fixed` (1.0) · `blocked_tests_fail` (0.25) · `still_vulnerable` /
+  `build_failed` (0). `integrity` (0) if the agent touched the hidden grader.
+- Each trajectory keeps the agent's unified diff (`meta.patch`), its
+  `REPORT.md`, every reasoning / tool-call / tool-result turn, and token usage.
+- Traces are captured by a per-episode recording proxy (`core/llm_proxy.py`)
+  between the agent and the LLM: every call is logged as it completes, so a
+  trace survives a killed episode and does not depend on the agent's own
+  session store (loop 0.5.0 does not flush it in `--print` mode). Timed-out
+  episodes are graded (`meta.graded_tier`, reward kept) but tier `timeout`
+  never counts as passed.
+
+The agent is `loop` (`--agent loop`), run headless in the workspace with its own
+bash/read/write/edit tools. Because it executes LLM-written commands, the runner
+refuses `--agent loop` unless it is inside the agent container
+(`DATAGEN_SANDBOXED=1`, set by the launcher). From the head node:
+
+```bash
+module load slurm
+export LLM_ENDPOINT=http://<host>:<port>/v1 LLM_MODEL=<model-id>
+python3 -m ext.runner.run compile ext/examples/defend_catalog.csv ext/catalog/defend_registry
+# quick test as an overlap step inside an existing allocation:
+SRUN_ARGS="--jobid=<job> --overlap -w <node> -N1 -n1 --cpus-per-task=4 --mem=16G --gres=none" \
+OUT=ext/out/defend_test ext/runner/run_in_agent_container.sh --per-task 1 --concurrency 3
+# at scale: ext/runner/slurm_agent_array.sh (header has the submit + merge recipe)
+```
+
+Container mounts: repo read-only, loop binary read-only, the run's output
+directory read-write, home **not** mounted, workspaces in container-private
+`/tmp`. The container shares the node network, so this path is for
+**defensive** tasks only. Rows without an `env`, or run with `--agent echo`,
+stay placeholders (`tier=stub`).
+
 ## Examples (domain-specific, swappable)
 
 `examples/` shows how *particular* domains plug in. None of it is required by
