@@ -192,6 +192,28 @@ python -m ext.runner.run generate --registry ext/catalog/registry.parquet \
   --where engine=mlt --per-task 2 --mlt-model llm --judge-model llm --concurrency 4
 ```
 
+## Synthesizing defend tasks
+
+`synth-tasks` grows the defend catalog: an LLM proposes a complete task bundle
+(a component with one planted weakness, a reference fix, a hidden exploit check,
+hidden functional tests) and every candidate is **validated** by the Stage-4
+grader before admission. A candidate is admitted only when the exploit
+reproduces on the original, the reference fix blocks it, and the fix keeps all
+functional tests passing; otherwise it is rejected with the reason. Validation
+builds and runs model-written code, so it only runs inside the agent container.
+
+```bash
+# inside the agent container (DATAGEN_SANDBOXED=1):
+python3 -m ext.runner.run synth-tasks --cwe CWE-22 --cwe CWE-78 --language python \
+  --per-combo 2 --out ext/out/synth
+# review ext/out/synth/admitted/, then:
+python3 -m ext.runner.run accept-envs --admitted ext/out/synth/admitted \
+  --dest ext/envs/defend_tasks
+```
+
+Everything here is defensive: each task is a patching exercise with a known-good
+fix. The offensive / attack path is intentionally not built.
+
 ## Examples (domain-specific, swappable)
 
 `examples/` shows how *particular* domains plug in. None of it is required by
@@ -217,3 +239,11 @@ Env adapters that need network isolation set `requires_authorization=True`; the
 runner refuses to launch them without an authorization token, and the router
 forces an `isolated` (no-egress) sandbox whenever a catalog flags a task that
 way. This is for authorized, sandboxed data generation.
+
+The defend path's container shares the node network (it can reach the LLM and
+the internet), so it is for **defensive** tasks only. An offensive / attack
+path would require true network isolation (no route to the internet or the
+cluster). On the current agent image that is **not available**: it has no
+`iproute2`, so a new network namespace cannot even be configured, let alone
+verified sealed. Until a sealed, LLM-only-egress sandbox exists and is proven,
+no attack-path adapters are provided and none should be added.
