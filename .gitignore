@@ -122,3 +122,9 @@ graphify-out/
 
 # Soket DataGen run outputs (generated trajectories/ledgers)
 ext/out*/
+# Compiled catalog registry (build artifact: python -m ext.runner.run compile ...)
+ext/catalog/registry.*
+# Local session transcripts
+datadesigner.txt
+# Local code-analysis tool output
+.ua/
