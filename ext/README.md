@@ -162,6 +162,36 @@ directory read-write, home **not** mounted, workspaces in container-private
 **defensive** tasks only. Rows without an `env`, or run with `--agent echo`,
 stay placeholders (`tier=stub`).
 
+## Multi-turn: simulated-user conversations
+
+`mlt` rows run as real conversations with `--mlt-model llm`:
+
+1. **Brief** — one LLM call designs the user for each variant from the task
+   family, its labels and its facets: persona, goal, private details (revealed
+   only when relevant), behavior (including manipulation attempts when the task
+   family is about resisting them), opening message, success criteria.
+2. **Conversation** — the assistant model answers the history and never sees the
+   brief; the simulated user (same model, or `--user-model-name`) replies in
+   character and ends with `[DONE]`. At most `--mlt-max-turns` assistant turns;
+   the transcript always ends on an assistant turn.
+3. **Judging** — with `--judge-model llm`, the judge scores only the assistant
+   turns against the hidden brief (`goal_handling`, `correctness`,
+   `consistency`, `communication`).
+
+`meta.end_reason` records why it stopped (`user_done`, `max_turns`,
+`truncated`, `empty_reply`, `sim_error`, `error`); only clean endings can pass.
+Without `--mlt-model llm`, `mlt` rows stay placeholders (`tier=stub`).
+
+Facets set the scene for both single-turn and multi-turn data, so they must suit
+the catalog. The default spec draws global regions; for a catalog anchored in
+one country use a matching spec, e.g. `--facets ext/examples/facets_india.json`
+for the India-centric cyber taxonomy (1930 helpline, RBI/CERT-In context).
+
+```bash
+python -m ext.runner.run generate --registry ext/catalog/registry.parquet \
+  --where engine=mlt --per-task 2 --mlt-model llm --judge-model llm --concurrency 4
+```
+
 ## Examples (domain-specific, swappable)
 
 `examples/` shows how *particular* domains plug in. None of it is required by
