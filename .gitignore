@@ -119,3 +119,6 @@ fern/components/notebooks/*.ts
 
 # Graphify structural analysis cache (CI-only, cached via actions/cache)
 graphify-out/
+
+# Soket DataGen run outputs (generated trajectories/ledgers)
+ext/out*/
