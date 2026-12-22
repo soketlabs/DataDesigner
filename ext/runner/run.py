@@ -116,23 +116,33 @@ def cmd_generate(args: argparse.Namespace) -> None:
             traj = run_mlt(scenario)
         else:
             traj = run_sgl(scenario, grader=rt.grader, model_fn=sgl_model_fn)
-        if judge_fn is not None and rt.grader == "rubric":
+        # Skip the judge for rows already known to be unusable (saves a model call each).
+        if judge_fn is not None and rt.grader == "rubric" and traj.tier not in ("truncated", "gen_error"):
             grade = grade_rubric(traj, scenario.prompt, judge_fn, threshold=args.pass_threshold)
             traj = apply_grade(traj, grade)
         return classifier.label(traj)
+
+    errors: list[str] = []
+
+    def _safe_run(scenario):
+        try:
+            return _run_one(scenario)
+        except Exception as exc:  # isolate per-scenario failures from the batch
+            errors.append(f"{scenario.scenario_id} ({scenario.id}): {exc!r}")
+            return None
 
     scenarios = list(expand(df, limit_per_task=args.limit))
     trajectories = []
     concurrency = max(1, int(getattr(args, "concurrency", 1)))
     if concurrency == 1:
         for scenario in scenarios:
-            traj = _run_one(scenario)
+            traj = _safe_run(scenario)
             if traj is not None:
                 trajectories.append(traj)
     else:
         # Engine calls (esp. live SGL over HTTP) are I/O-bound; run them in parallel.
         with ThreadPoolExecutor(max_workers=concurrency) as pool:
-            futures = [pool.submit(_run_one, s) for s in scenarios]
+            futures = [pool.submit(_safe_run, s) for s in scenarios]
             for i, fut in enumerate(as_completed(futures), 1):
                 traj = fut.result()
                 if traj is not None:
@@ -147,6 +157,8 @@ def cmd_generate(args: argparse.Namespace) -> None:
     ledger_mod.write(led, out / "ledger")
     print(f"generated {len(trajectories)} trajectories -> {out / 'trajectories.jsonl'}")
     print(f"accepted (passed): {sum(t.passed for t in trajectories)}")
+    if errors:
+        print(f"scenario errors: {len(errors)} (first: {errors[0]})")
     views = ledger_mod.summarize(led)
     first_dim = next((d for d in ("engine", *views) if d in views), None)
     if first_dim:
