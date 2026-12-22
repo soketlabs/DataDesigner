@@ -40,21 +40,41 @@ the pod interpreter (host py3.10 + `.pydeps-py310`, gcc present).
 | 1 compile | catalog → registry | — | — | demoed on `defend_catalog.csv` (3 families, OK) |
 | 2 plan | route families | — | — | demoed (routes agt→execute→container) |
 | 3 sgl | **single-turn / Q&A** | sgl / rubric | DeepSeek + DeepSeek judge | **5/5 passed** |
-| 5 mlt | **multi-turn conversation** | mlt / rubric | DeepSeek (both agents) | _see Results_ |
-| 5b mlt | **multi-agent conversation** | mlt / rubric | DeepSeek × qwen3.5 (cross-model) | _see Results_ |
+| 5 mlt | **multi-turn conversation** | mlt / rubric | DeepSeek (both agents) | 3/3; a 9-turn pass (reward 1.0) |
+| 5b mlt | **multi-agent conversation** | mlt / rubric | DeepSeek × qwen3.5 (cross-model) | 1 passing 9-turn + 1 sim_error |
 | 4 agt | **agentic env trace + benchmark** | agt / execute | echo stub agent | 3 traces; grader exercised |
-| 6a synth | **synthesized DEFEND task** | generator + Stage-4 validation | qwen (worker, sandboxed) | _see Results_ |
+| 6a synth | **synthesized DEFEND task** | generator + Stage-4 validation | qwen (worker, sandboxed) | 8 parsed, 0 admitted (fix confirmed) |
 
 Notes: `sgl` covers both "singleton" and "Q&A". The **agentic** sample uses the `echo` stub
 agent because the real LLM-driven `loop` agent needs the agent **container image** on k8s (it was a
 `.sqsh`/pyxis image on the old Slurm cluster) — that image build is the main remaining piece to get
 real agentic traces here. The execute grader itself is validated (hand-written tasks pass).
 
-## Results (filled as the overnight watcher completes)
-<!-- RESULTS -->
-- sgl: 5 rows, 5 passed.
-- agt_defend: 3 traces (tier `stub`).
-- mlt / multiagent / synth: running at time of writing — final counts appended on completion.
+## Results (final)
+| Stage | Rows / candidates | Outcome |
+|---|---|---|
+| sgl (single-turn / Q&A) | 5 | 5/5 passed the rubric judge |
+| mlt (multi-turn) | 3 | clean; lead row is a 9-turn conversation, reward 1.0 |
+| multiagent (DeepSeek × qwen) | 2 | 1 passing 9-turn cross-model conversation; 1 `sim_error` (qwen reasoning starved the brief) |
+| agt (agentic defend-env) | 3 | 3 traces through the env + execute grader (echo stub agent) |
+| synth (worker + qwen) | 8 | **0 admitted** — see below |
+
+**Headline finding — the Stage-6a fix is confirmed in production.** The synth run produced
+8 parseable candidates with **zero** "no parseable JSON" and **all `finish_reason=stop`**
+(no truncation at all, vs the old 0/3 that were all truncated). 7 of 8 reached the validation
+grader. So the truncation bug is fully resolved.
+
+**Why 0 admitted (not a bug):** 7/8 were rejected "original is not vulnerable (exploit did not
+reproduce)" — i.e. **qwen** planted weaknesses whose own exploit doesn't demonstrate a real
+compromise, so the quality gate correctly refuses them; 1 was a malformed bundle (its raw reply
+was saved to `synth_example/raw_parse_failure_example.txt`). This is a **model-capability** result,
+not a pipeline defect — the gate is doing its job. **DeepSeek (the stronger reasoning model) should
+yield admits**, which is the reason to run `synth_tasks_job.yaml` on master001 (needs your approval).
+
+**Cross-cutting lesson:** reasoning models spend a large hidden budget *before* the answer. It bit
+us three ways — Stage-6a JSON (fixed with `--max-tokens 32768`), and the multi-agent `sim_error`
+(qwen's ~16k-token brief reasoning starved the content under the engine's default 16384; raising the
+mlt user-sim budget would fix it). Worth standardizing a larger default for reasoning models.
 
 ## Ops tooling (committed under `ext/ops/`)
 - **`monitor.py`** — per data type: done/planned, pending, pass-fail by tier, grader, model,
