@@ -17,7 +17,7 @@ from collections.abc import Callable
 
 from ext.core.env_contract import Scenario
 from ext.core.trajectory import Trajectory, Turn
-from ext.engines.glm_model import ModelResult
+from ext.engines.glm_model import ModelCallError, ModelResult
 
 ModelFn = Callable[[str], "str | ModelResult"]
 
@@ -28,10 +28,20 @@ def _offline_model(prompt: str) -> str:
 
 def run_sgl(scenario: Scenario, grader: str = "rubric", model_fn: ModelFn | None = None) -> Trajectory:
     model_fn = model_fn or _offline_model
-    result = model_fn(scenario.prompt)
+    try:
+        result = model_fn(scenario.prompt)
+    except ModelCallError as exc:
+        # One failed call must not kill a large run: record a failed trajectory instead.
+        traj = Trajectory(scenario_id=scenario.scenario_id, id=scenario.id, engine="sgl")
+        traj.turns = [Turn(role="user", content=scenario.prompt)]
+        traj.passed, traj.reward, traj.tier = False, 0.0, "gen_error"
+        traj.meta.update({"grader": grader, "error": str(exc)})
+        return traj
 
+    finish_reason = ""
     if isinstance(result, ModelResult):
         answer, reasoning, usage = result.content, result.reasoning, result.usage
+        finish_reason = result.finish_reason
     else:
         answer, reasoning, usage = str(result), "", {}
 
@@ -49,4 +59,8 @@ def run_sgl(scenario: Scenario, grader: str = "rubric", model_fn: ModelFn | None
     traj.passed = bool(answer.strip())
     traj.reward = 1.0 if traj.passed else 0.0
     traj.meta["grader"] = grader
+    traj.meta["finish_reason"] = finish_reason
+    if finish_reason == "length":
+        # The token budget cut the answer off: never accept a truncated example.
+        traj.passed, traj.reward, traj.tier = False, 0.0, "truncated"
     return traj
