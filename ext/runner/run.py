@@ -28,6 +28,7 @@ from ext.core import ledger as ledger_mod
 from ext.core.classify import Classifier
 from ext.core.prompt_synthesis import DEFAULT_SYSTEM
 from ext.core.router import route
+from ext.core.rubric import JUDGE_SYSTEM, apply_grade, grade_rubric
 from ext.core.sampler import expand
 from ext.engines.agt import run_agt
 from ext.engines.glm_model import make_glm_model_fn
@@ -92,6 +93,17 @@ def cmd_generate(args: argparse.Namespace) -> None:
             endpoint=args.sgl_endpoint, model=args.sgl_model_name, system=DEFAULT_SYSTEM
         )
 
+    # Rubric judge: off (default, non-empty = pass) or a live LLM judge (GLM).
+    judge_fn = None
+    if getattr(args, "judge_model", "none") == "glm":
+        judge_fn = make_glm_model_fn(
+            endpoint=args.judge_endpoint or args.sgl_endpoint,
+            model=args.judge_model_name or args.sgl_model_name,
+            system=JUDGE_SYSTEM,
+            temperature=0.0,
+            top_p=1.0,
+        )
+
     def _run_one(scenario):
         """Route and run a single scenario end to end, returning a labeled trajectory."""
         r = rowmap[scenario.id]
@@ -104,6 +116,9 @@ def cmd_generate(args: argparse.Namespace) -> None:
             traj = run_mlt(scenario)
         else:
             traj = run_sgl(scenario, grader=rt.grader, model_fn=sgl_model_fn)
+        if judge_fn is not None and rt.grader == "rubric":
+            grade = grade_rubric(traj, scenario.prompt, judge_fn, threshold=args.pass_threshold)
+            traj = apply_grade(traj, grade)
         return classifier.label(traj)
 
     scenarios = list(expand(df, limit_per_task=args.limit))
@@ -161,6 +176,14 @@ def main() -> None:
                            help="OpenAI-compatible base URL (default: $GLM_ENDPOINT)")
             s.add_argument("--sgl-model-name", default=None,
                            help="model name at the endpoint (default: $GLM_MODEL, e.g. GLM-5.3)")
+            s.add_argument("--judge-model", choices=["none", "glm"], default="none",
+                           help="rubric grader: 'none' (non-empty = pass) or a live 'glm' LLM judge")
+            s.add_argument("--judge-endpoint", default=None,
+                           help="judge base URL (default: same as --sgl-endpoint / $GLM_ENDPOINT)")
+            s.add_argument("--judge-model-name", default=None,
+                           help="judge model name (default: same as SGL model)")
+            s.add_argument("--pass-threshold", type=float, default=0.7,
+                           help="rubric reward in [0,1] needed to count a row as passed")
             s.add_argument("--concurrency", type=int, default=1,
                            help="parallel in-flight engine calls (I/O-bound; try 4-16 for a live endpoint)")
         s.set_defaults(fn=fn)
