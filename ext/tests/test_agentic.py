@@ -279,7 +279,8 @@ def test_proxy_relays_bytes_unchanged_and_records_calls():
     try:
         with tempfile.TemporaryDirectory() as d:
             log = Path(d) / "calls.jsonl"
-            payload = {"model": "m", "messages": [{"role": "user", "content": "hi"}], "stream": True}
+            payload = {"model": "m", "messages": [{"role": "user", "content": "hi"}], "stream": True,
+                       "tools": [{"type": "function", "function": {"name": "bash"}}]}
             _, direct = _post(upstream + "/chat/completions", payload)
             with RecordingProxy(upstream, log) as base:
                 status, via_proxy = _post(base + "/chat/completions", payload)
