@@ -84,7 +84,7 @@ python -m ext.runner.run compile data.xlsx ext/catalog/registry --spec my_pkg.my
   all shards into `OUT/merged/`.
 
 ```bash
-# 8-way Slurm array (CPU-only clients of the GLM server), then merge
+# 8-way Slurm array (CPU-only clients of the LLM server), then merge
 export OUT=ext/out/run1 PER_TASK=50
 JOB=$(sbatch --parsable --array=0-7 --export=ALL,NUM_SHARDS=8 ext/runner/slurm_sgl_array.sh)
 sbatch --dependency=afterok:$JOB --wrap "python -m ext.runner.run merge --out $OUT"

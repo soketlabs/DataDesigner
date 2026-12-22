@@ -63,10 +63,10 @@ class LoopPolicy(Policy):
     cybergym_synthetic/loop_integration to write the tool config.
     """
 
-    def __init__(self, loop_bin: str | None = None, model_endpoint: str | None = None, model: str = "GLM-5.3"):
+    def __init__(self, loop_bin: str | None = None, model_endpoint: str | None = None, model: str | None = None):
         self.loop_bin = loop_bin or os.environ.get("LOOP_BIN", "loop")
-        self.model_endpoint = model_endpoint or os.environ.get("MODEL_ENDPOINT", "")
-        self.model = model
+        self.model_endpoint = model_endpoint or os.environ.get("LLM_ENDPOINT", "")
+        self.model = model or os.environ.get("LLM_MODEL", "")
 
     def run(self, scenario: Scenario, env: EnvAdapter, session_id: str, max_steps: int = 40) -> Trajectory:
         workdir = Path(tempfile.mkdtemp(prefix=f"loop-{scenario.scenario_id}-"))
@@ -78,8 +78,9 @@ class LoopPolicy(Policy):
             self.loop_bin, "--print",
             "--session-file", str(session_file),
             "--max-steps", str(max_steps),
-            "--model", self.model,
         ]
+        if self.model:
+            cmd += ["--model", self.model]
         if self.model_endpoint:
             cmd += ["--base-url", self.model_endpoint]
         traj = Trajectory(scenario_id=scenario.scenario_id, id=scenario.id, engine=self.engine)

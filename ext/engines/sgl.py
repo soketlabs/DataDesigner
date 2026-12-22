@@ -2,8 +2,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """SGL engine: single-turn prompt -> response, graded exact or by rubric.
 
-Real path: pass a ``model_fn`` that calls a live endpoint — e.g. the GLM-5.3
-server via ``ext.engines.glm_model.make_glm_model_fn``. The model function may
+Real path: pass a ``model_fn`` that calls a live endpoint — e.g. any
+OpenAI-compatible server via ``ext.engines.llm_model.make_llm_model_fn``. The model function may
 return either a plain string or a ``ModelResult`` (content + reasoning + token
 usage); when it returns the latter, the reasoning trace and usage are captured
 onto the trajectory for SFT/DPO export.
@@ -17,7 +17,7 @@ from collections.abc import Callable
 
 from ext.core.env_contract import Scenario
 from ext.core.trajectory import Trajectory, Turn
-from ext.engines.glm_model import ModelCallError, ModelResult
+from ext.engines.llm_model import ModelCallError, ModelResult
 
 ModelFn = Callable[[str], "str | ModelResult"]
 
