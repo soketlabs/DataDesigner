@@ -28,6 +28,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import shutil
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 
@@ -35,7 +36,7 @@ import pandas as pd
 
 from ext.catalog.compile import compile_catalog, validate
 from ext.core import ledger as ledger_mod
-from ext.core import task_gen
+from ext.core import env_gen, task_gen
 from ext.core.agent_adapter import EchoPolicy, LoopPolicy, Policy
 from ext.core.classify import Classifier
 from ext.core.env_contract import EnvAdapter
@@ -479,6 +480,79 @@ def cmd_accept_tasks(args: argparse.Namespace) -> None:
     print("validation:", "OK" if not problems else problems)
 
 
+def cmd_synth_tasks(args: argparse.Namespace) -> None:
+    """Generate new defend tasks with an LLM and validate each; admit only the ones that work."""
+    if os.environ.get("DATAGEN_SANDBOXED") != "1" and not args.allow_host_execution:
+        raise SystemExit(
+            "error: synth-tasks builds and runs model-written code. Run it inside the agent container "
+            "(ext/runner/run_in_agent_container.sh sets DATAGEN_SANDBOXED=1), or pass --allow-host-execution."
+        )
+    try:
+        model_fn = make_llm_model_fn(endpoint=args.llm_endpoint, model=args.llm_model_name,
+                                     system=env_gen.GENERATOR_SYSTEM, temperature=0.9)
+    except ModelConfigError as exc:
+        raise SystemExit(f"error: {exc}") from None
+
+    out = Path(args.out)
+    candidates = out / "candidates"
+    admitted_dir = out / "admitted"
+    candidates.mkdir(parents=True, exist_ok=True)
+    admitted_dir.mkdir(parents=True, exist_ok=True)
+    workspace_root = Path(args.workspace_root or os.environ.get("DATAGEN_WORKSPACE", "/tmp")) / "env-gen"
+    workspace_root.mkdir(parents=True, exist_ok=True)
+
+    cwes = args.cwe or ["CWE-22"]
+    languages = args.language or ["python"]
+    jobs = [(c, lang, i) for c in cwes for lang in languages for i in range(args.per_combo)]
+    manifest = out / "manifest.jsonl"
+    admitted = 0
+
+    def _run(job):
+        cwe, lang, _ = job
+        return env_gen.generate_one(model_fn, cwe, lang, candidates, workspace_root, theme=args.theme)
+
+    with manifest.open("w", encoding="utf-8") as mf:
+        with ThreadPoolExecutor(max_workers=max(1, args.concurrency)) as pool:
+            for i, verdict in enumerate(pool.map(_run, jobs), 1):
+                mf.write(json.dumps(verdict, ensure_ascii=False) + "\n")
+                mf.flush()
+                mark = "ADMIT" if verdict.get("admit") else "reject"
+                print(f"  [{i}/{len(jobs)}] {mark} {verdict.get('name') or '-'} ({verdict['cwe']}/{verdict['language']})"
+                      + ("" if verdict.get("admit") else f": {verdict.get('reason')}"), flush=True)
+                if verdict.get("admit"):
+                    name = verdict["name"]
+                    dest = admitted_dir / name
+                    if dest.exists():
+                        shutil.rmtree(dest)
+                    shutil.copytree(candidates / name, dest)
+                    admitted += 1
+    print(f"admitted {admitted}/{len(jobs)} -> {admitted_dir}  (manifest: {manifest})")
+    print("Review the admitted bundles, then: accept-envs --admitted "
+          f"{admitted_dir} --dest ext/envs/defend_tasks")
+
+
+def cmd_accept_envs(args: argparse.Namespace) -> None:
+    """Copy reviewed, validated synthetic defend tasks into a defend_tasks directory."""
+    admitted = Path(args.admitted)
+    dest = Path(args.dest)
+    dest.mkdir(parents=True, exist_ok=True)
+    names = [args.name] if args.name else sorted(p.name for p in admitted.iterdir() if (p / "task.json").is_file())
+    copied = []
+    for name in names:
+        src = admitted / name
+        if not (src / "task.json").is_file():
+            raise SystemExit(f"error: {src} is not a task bundle")
+        target = dest / name
+        if target.exists() and not args.force:
+            print(f"  skip {name}: already exists in {dest} (use --force to replace)")
+            continue
+        if target.exists():
+            shutil.rmtree(target)
+        shutil.copytree(src, target)
+        copied.append(name)
+    print(f"copied {len(copied)} task(s) into {dest}: {copied}")
+
+
 def main() -> None:
     p = argparse.ArgumentParser(prog="soket-datagen")
     sub = p.add_subparsers(required=True)
@@ -576,6 +650,27 @@ def main() -> None:
     at.add_argument("--out", required=True, help="new registry path (must differ from --registry)")
     at.add_argument("--all", action="store_true", help="accept every valid proposal without the approved column")
     at.set_defaults(fn=cmd_accept_tasks)
+
+    st = sub.add_parser("synth-tasks", help="LLM generates new DEFEND tasks; each is validated before admission")
+    st.add_argument("--cwe", action="append", help="weakness to target, e.g. CWE-22 (repeatable)")
+    st.add_argument("--language", action="append", help="python or c (repeatable)")
+    st.add_argument("--theme", default=None, help="optional setting/domain hint for the component")
+    st.add_argument("--per-combo", type=int, default=1, help="candidates per (cwe, language)")
+    st.add_argument("--out", required=True, help="review directory for candidates / manifest / admitted")
+    st.add_argument("--workspace-root", default=None, help="scratch for validation builds (default: $DATAGEN_WORKSPACE or /tmp)")
+    st.add_argument("--llm-endpoint", default=None, help="OpenAI-compatible base URL (default: $LLM_ENDPOINT)")
+    st.add_argument("--llm-model-name", default=None, help="model id (default: $LLM_MODEL)")
+    st.add_argument("--concurrency", type=int, default=2)
+    st.add_argument("--allow-host-execution", action="store_true",
+                    help="allow synth-tasks outside the agent container (it builds and runs generated code)")
+    st.set_defaults(fn=cmd_synth_tasks)
+
+    ae = sub.add_parser("accept-envs", help="copy reviewed, validated synthetic defend tasks into defend_tasks/")
+    ae.add_argument("--admitted", required=True, help="the synth-tasks admitted/ directory")
+    ae.add_argument("--dest", default="ext/envs/defend_tasks", help="destination defend_tasks directory")
+    ae.add_argument("--name", default=None, help="accept only this task (default: all admitted)")
+    ae.add_argument("--force", action="store_true", help="replace a task of the same name")
+    ae.set_defaults(fn=cmd_accept_envs)
 
     args = p.parse_args()
     try:
