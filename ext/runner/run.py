@@ -41,7 +41,7 @@ from ext.core.rubric import JUDGE_SYSTEM, apply_grade, grade_rubric
 from ext.core.sampler import expand, plan_targets, shard_of
 from ext.core.trajectory import Trajectory
 from ext.engines.agt import run_agt
-from ext.engines.glm_model import make_glm_model_fn
+from ext.engines.llm_model import ModelConfigError, make_llm_model_fn
 from ext.engines.mlt import run_mlt
 from ext.engines.sgl import run_sgl
 from ext.envs.mock_echo import MockEchoEnv
@@ -159,17 +159,17 @@ def cmd_generate(args: argparse.Namespace) -> None:
     classifier = Classifier(registry)
     rowmap = df.set_index("id").to_dict(orient="index")
 
-    # SGL model: offline stub (default) or a live OpenAI-compatible endpoint (GLM).
+    # SGL model: offline stub (default) or a live OpenAI-compatible LLM endpoint.
     sgl_model_fn = None
-    if getattr(args, "sgl_model", "offline") == "glm":
-        sgl_model_fn = make_glm_model_fn(
+    if getattr(args, "sgl_model", "offline") == "llm":
+        sgl_model_fn = make_llm_model_fn(
             endpoint=args.sgl_endpoint, model=args.sgl_model_name, system=DEFAULT_SYSTEM
         )
 
-    # Rubric judge: off (default, non-empty = pass) or a live LLM judge (GLM).
+    # Rubric judge: off (default, non-empty = pass) or a live LLM judge.
     judge_fn = None
-    if getattr(args, "judge_model", "none") == "glm":
-        judge_fn = make_glm_model_fn(
+    if getattr(args, "judge_model", "none") == "llm":
+        judge_fn = make_llm_model_fn(
             endpoint=args.judge_endpoint or args.sgl_endpoint,
             model=args.judge_model_name or args.sgl_model_name,
             system=JUDGE_SYSTEM,
@@ -285,16 +285,16 @@ def main() -> None:
                            help="discard this shard's existing checkpoint instead of resuming")
             s.add_argument("--no-retry-errors", action="store_true",
                            help="on resume, do not re-run scenarios that failed with gen_error/judge_error")
-            s.add_argument("--sgl-model", choices=["offline", "glm"], default="offline",
-                           help="SGL generation backend: 'offline' stub (default) or live 'glm' endpoint")
+            s.add_argument("--sgl-model", choices=["offline", "llm"], default="offline",
+                           help="SGL generation backend: 'offline' stub (default) or a live 'llm' endpoint")
             s.add_argument("--sgl-endpoint", default=None,
-                           help="OpenAI-compatible base URL (default: $GLM_ENDPOINT)")
+                           help="OpenAI-compatible base URL (default: $LLM_ENDPOINT)")
             s.add_argument("--sgl-model-name", default=None,
-                           help="model name at the endpoint (default: $GLM_MODEL, e.g. GLM-5.3)")
-            s.add_argument("--judge-model", choices=["none", "glm"], default="none",
-                           help="rubric grader: 'none' (non-empty = pass) or a live 'glm' LLM judge")
+                           help="model id served at the endpoint (default: $LLM_MODEL)")
+            s.add_argument("--judge-model", choices=["none", "llm"], default="none",
+                           help="rubric grader: 'none' (non-empty = pass) or a live 'llm' judge")
             s.add_argument("--judge-endpoint", default=None,
-                           help="judge base URL (default: same as --sgl-endpoint / $GLM_ENDPOINT)")
+                           help="judge base URL (default: same as --sgl-endpoint / $LLM_ENDPOINT)")
             s.add_argument("--judge-model-name", default=None,
                            help="judge model name (default: same as SGL model)")
             s.add_argument("--pass-threshold", type=float, default=0.7,
@@ -309,7 +309,10 @@ def main() -> None:
     m.set_defaults(fn=cmd_merge)
 
     args = p.parse_args()
-    args.fn(args)
+    try:
+        args.fn(args)
+    except ModelConfigError as exc:
+        raise SystemExit(f"error: {exc}") from None
 
 
 if __name__ == "__main__":

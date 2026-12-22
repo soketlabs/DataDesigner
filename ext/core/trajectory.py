@@ -21,7 +21,7 @@ from typing import Any
 class Turn:
     role: str                       # "user" | "assistant" | "tool"
     content: str = ""
-    reasoning: str = ""             # separated reasoning_content (e.g. GLM)
+    reasoning: str = ""             # separated reasoning_content (reasoning models)
     tool_call: dict[str, Any] | None = None
     tool_result: dict[str, Any] | None = None
 

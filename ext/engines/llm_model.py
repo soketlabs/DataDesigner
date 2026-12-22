@@ -2,20 +2,20 @@
 # SPDX-License-Identifier: Apache-2.0
 """A real single-turn model function backed by an OpenAI-compatible endpoint.
 
-This is the concrete ``model_fn`` seam for the SGL engine. It targets the
-cluster's GLM-5.3 server (OpenAI-compatible ``/v1``), but works against any
-OpenAI-compatible chat endpoint (LiteLLM proxy, vLLM, SGLang, ...).
+This is the concrete ``model_fn`` seam for the SGL engine. It works against any
+OpenAI-compatible chat endpoint (SGLang, vLLM, a LiteLLM proxy, ...).
 
 Deliberately dependency-free: it POSTs with ``urllib`` so it runs anywhere the
 spine runs, with no openai/litellm import. It returns a ``ModelResult`` carrying
 the answer, the separated reasoning trace (``reasoning_content`` when the server
-emits it, as GLM does), and token usage — all of which flow into the captured
+emits it, as reasoning models do), and token usage — all of which flow into the captured
 trajectory for SFT/DPO export.
 
-Defaults come from the environment so nothing is hardcoded to one host:
-    GLM_ENDPOINT   (default http://soketlab-slurm008:30000/v1)
-    GLM_MODEL      (default GLM-5.3)
-    GLM_API_KEY    (default EMPTY)
+Nothing is hardcoded to a host or a model. Endpoint and model come from the
+arguments, else from the environment (read when the function is built):
+    LLM_ENDPOINT   base URL, e.g. http://host:port/v1   (required)
+    LLM_MODEL      model id served at that endpoint      (required)
+    LLM_API_KEY    bearer token                          (default EMPTY)
 """
 
 from __future__ import annotations
@@ -27,9 +27,9 @@ import urllib.error
 import urllib.request
 from dataclasses import dataclass, field
 
-DEFAULT_ENDPOINT = os.environ.get("GLM_ENDPOINT", "http://soketlab-slurm008:30000/v1")
-DEFAULT_MODEL = os.environ.get("GLM_MODEL", "GLM-5.3")
-DEFAULT_API_KEY = os.environ.get("GLM_API_KEY", "EMPTY")
+ENV_ENDPOINT = "LLM_ENDPOINT"
+ENV_MODEL = "LLM_MODEL"
+ENV_API_KEY = "LLM_API_KEY"
 
 
 @dataclass
@@ -43,18 +43,22 @@ class ModelResult:
     raw: dict = field(default_factory=dict)
 
 
+class ModelConfigError(ValueError):
+    """Raised when no endpoint or model is configured."""
+
+
 class ModelCallError(RuntimeError):
     """Raised when the model endpoint cannot be reached or returns an error."""
 
 
-def make_glm_model_fn(
+def make_llm_model_fn(
     *,
     endpoint: str | None = None,
     model: str | None = None,
     api_key: str | None = None,
     temperature: float = 0.8,
     top_p: float = 0.95,
-    # GLM-5.3 is a reasoning model: reasoning_tokens count against max_tokens, so the
+    # Reasoning models count reasoning_tokens against max_tokens, so the
     # budget must leave room for the answer after the reasoning pass. Reasoning varies
     # widely across variants (observed 3.5k-8k+ tokens on well-posed prompts); 8192
     # truncated answers, so 16384 is the default. Unused budget costs nothing.
@@ -69,10 +73,16 @@ def make_glm_model_fn(
     The returned function is the ``model_fn`` that ``run_sgl`` consumes.
     """
 
-    base = (endpoint or DEFAULT_ENDPOINT).rstrip("/")
+    endpoint = endpoint or os.environ.get(ENV_ENDPOINT, "")
+    model = model or os.environ.get(ENV_MODEL, "")
+    if not endpoint or not model:
+        raise ModelConfigError(
+            f"no LLM configured: set {ENV_ENDPOINT} and {ENV_MODEL} "
+            "(or pass endpoint=/model=, e.g. --sgl-endpoint / --sgl-model-name)"
+        )
+    base = endpoint.rstrip("/")
     url = f"{base}/chat/completions"
-    model = model or DEFAULT_MODEL
-    key = api_key or DEFAULT_API_KEY
+    key = api_key or os.environ.get(ENV_API_KEY, "EMPTY")
 
     def _call(prompt: str) -> ModelResult:
         messages: list[dict[str, str]] = []
@@ -99,12 +109,12 @@ def make_glm_model_fn(
                     body = json.loads(response.read().decode("utf-8"))
                 break
             except json.JSONDecodeError as exc:
-                raise ModelCallError(f"GLM returned non-JSON from {url}: {exc}") from exc
+                raise ModelCallError(f"LLM returned non-JSON from {url}: {exc}") from exc
             except (urllib.error.URLError, TimeoutError, OSError) as exc:
                 # Transient on a shared server (queueing, timeouts, resets): back off and retry.
                 if attempt == retries:
                     raise ModelCallError(
-                        f"GLM request to {url} failed after {retries + 1} attempts: {exc}"
+                        f"LLM request to {url} failed after {retries + 1} attempts: {exc}"
                     ) from exc
                 time.sleep(backoff * (attempt + 1))
 
@@ -112,7 +122,7 @@ def make_glm_model_fn(
             choice = body["choices"][0]
             message = choice["message"]
         except (KeyError, IndexError, TypeError) as exc:
-            raise ModelCallError(f"GLM response missing choices/message: {body!r}") from exc
+            raise ModelCallError(f"LLM response missing choices/message: {body!r}") from exc
 
         return ModelResult(
             content=message.get("content") or "",
