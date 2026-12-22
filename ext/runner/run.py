@@ -489,7 +489,8 @@ def cmd_synth_tasks(args: argparse.Namespace) -> None:
         )
     try:
         model_fn = make_llm_model_fn(endpoint=args.llm_endpoint, model=args.llm_model_name,
-                                     system=env_gen.GENERATOR_SYSTEM, temperature=0.9)
+                                     system=env_gen.GENERATOR_SYSTEM, temperature=0.9,
+                                     max_tokens=args.max_tokens)
     except ModelConfigError as exc:
         raise SystemExit(f"error: {exc}") from None
 
@@ -660,6 +661,9 @@ def main() -> None:
     st.add_argument("--workspace-root", default=None, help="scratch for validation builds (default: $DATAGEN_WORKSPACE or /tmp)")
     st.add_argument("--llm-endpoint", default=None, help="OpenAI-compatible base URL (default: $LLM_ENDPOINT)")
     st.add_argument("--llm-model-name", default=None, help="model id (default: $LLM_MODEL)")
+    st.add_argument("--max-tokens", type=int, default=32768,
+                    help="generation budget; must cover a reasoning model's hidden trace AND the "
+                         "full 4-file JSON bundle, or the JSON is truncated and nothing parses")
     st.add_argument("--concurrency", type=int, default=2)
     st.add_argument("--allow-host-execution", action="store_true",
                     help="allow synth-tasks outside the agent container (it builds and runs generated code)")

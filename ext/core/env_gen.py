@@ -33,6 +33,7 @@ import json
 import re
 import shutil
 import tempfile
+import time
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -86,9 +87,91 @@ def build_prompt(cwe: str, language: str, theme: str | None = None) -> str:
     )
 
 
+def _repair_truncated_json(text: str) -> str | None:
+    """Best-effort close a JSON object cut off by the token budget.
+
+    Scans from the first ``{`` tracking string/escape state and a bracket stack, then
+    closes any dangling string and open containers. String-aware, so braces *inside*
+    code values do not confuse it. Returns a candidate string to ``json.loads`` (which
+    may still be rejected), or ``None`` when there is nothing to repair. Never invents
+    content: a value truncated mid-code yields a short/empty string that later
+    structural validation and the grader reject — it does not fabricate a valid bundle.
+    """
+    start = text.find("{")
+    if start == -1:
+        return None
+    body = text[start:]
+    stack: list[str] = []
+    in_str = False
+    esc = False
+    for ch in body:
+        if in_str:
+            if esc:
+                esc = False
+            elif ch == "\\":
+                esc = True
+            elif ch == '"':
+                in_str = False
+            continue
+        if ch == '"':
+            in_str = True
+        elif ch in "{[":
+            stack.append(ch)
+        elif ch in "}]" and stack:
+            stack.pop()
+    if not in_str and not stack:
+        return None  # already balanced; strict parse should have handled it
+    repaired = body
+    if in_str:
+        if esc:  # dangling backslash would escape the quote we are about to add
+            repaired = repaired[:-1]
+        repaired += '"'
+    else:
+        tail = repaired.rstrip()
+        if tail.endswith((",", ":")):  # truncated right after a comma/colon — unrecoverable tail
+            repaired = tail[:-1]
+    for opener in reversed(stack):
+        repaired += "}" if opener == "{" else "]"
+    return repaired
+
+
+def _loads_lenient(text: str) -> dict[str, Any]:
+    """Strict JSON extraction, with a truncation-tolerant fallback. Raises ValueError if unusable."""
+    try:
+        return parse_judge_output(text)
+    except ValueError:
+        repaired = _repair_truncated_json((text or "").strip())
+        if repaired:
+            try:
+                obj = json.loads(repaired)
+                if isinstance(obj, dict):
+                    return obj
+            except json.JSONDecodeError:
+                pass
+        raise
+
+
+def _save_raw(candidates_dir: Path, cwe: str, language: str, reply: Any) -> Path:
+    """Persist an unparseable generation for inspection. Returns the file written."""
+    raw_dir = candidates_dir / "_raw"
+    raw_dir.mkdir(parents=True, exist_ok=True)
+    path = raw_dir / f"{_slug(cwe)}-{_slug(language)}-{int(time.time() * 1000)}.txt"
+    content = getattr(reply, "content", reply) or ""
+    reasoning = getattr(reply, "reasoning", "") or ""
+    finish = getattr(reply, "finish_reason", "") or ""
+    usage = getattr(reply, "usage", {}) or {}
+    path.write_text(
+        f"# finish_reason={finish} usage={usage}\n"
+        f"# ---- content ----\n{content}\n"
+        f"# ---- reasoning ----\n{reasoning}\n",
+        encoding="utf-8",
+    )
+    return path
+
+
 def parse_bundle(text: str) -> dict[str, Any]:
     """Extract and structurally validate a bundle JSON. Raises ValueError if unusable."""
-    bundle = parse_judge_output(text)
+    bundle = _loads_lenient(text)
     name = _slug(bundle.get("name", ""))
     language = str(bundle.get("language", "")).strip().lower()
     files = bundle.get("files")
@@ -189,13 +272,25 @@ def generate_one(
     verdict: dict[str, Any] = {"cwe": cwe, "language": language, "theme": theme}
     try:
         reply = model_fn(build_prompt(cwe, language, theme))
+    except Exception as exc:  # noqa: BLE001 -- endpoint failures are data, not crashes
+        verdict.update({"admit": False, "reason": f"model call failed: {exc}", "name": None})
+        return verdict
+    finish = getattr(reply, "finish_reason", "") or ""
+    try:
         bundle = parse_bundle(getattr(reply, "content", reply))
     except Exception as exc:  # noqa: BLE001 -- bad generations are data, not crashes
-        verdict.update({"admit": False, "reason": f"unusable generation: {exc}", "name": None})
+        raw_path = _save_raw(candidates_dir, cwe, language, reply)
+        # A reasoning model spends part of max_tokens on its hidden trace; when the budget
+        # runs out the JSON in `content` is cut off. Name that cause so the fix is obvious.
+        hint = " (generation truncated at token budget; raise --max-tokens)" if finish == "length" else ""
+        verdict.update({"admit": False, "name": None, "finish_reason": finish,
+                        "reason": f"unusable generation: {exc}{hint}", "raw": str(raw_path),
+                        "usage": getattr(reply, "usage", {}) or {}})
         return verdict
     name = bundle["name"]
     write_bundle(bundle, candidates_dir)
     verdict["name"] = name
+    verdict["finish_reason"] = finish
     with tempfile.TemporaryDirectory(dir=str(workspace_root)) as ws:
         try:
             verdict.update(validate_bundle(name, candidates_dir, Path(ws)))
