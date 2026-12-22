@@ -43,6 +43,13 @@ class Trajectory:
     def to_json(self) -> str:
         return json.dumps(asdict(self), ensure_ascii=False)
 
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> Trajectory:
+        """Rebuild a Trajectory from its ``to_json`` form (used by checkpoint/resume and merge)."""
+        fields = dict(data)
+        fields["turns"] = [Turn(**t) for t in fields.get("turns", [])]
+        return cls(**fields)
+
 
 def from_loop_session(session_path: str | Path) -> list[Turn]:
     """Normalize a loop session file (JSONL) into unified Turns.

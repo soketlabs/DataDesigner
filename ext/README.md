@@ -73,6 +73,23 @@ With an explicit spec (e.g. an xlsx whose columns need mapping):
 python -m ext.runner.run compile data.xlsx ext/catalog/registry --spec my_pkg.my_spec.SPEC
 ```
 
+## Scale: volume, resume, shards
+
+- **Volume:** `--per-task N` (same count per task family), `--budget TOTAL`
+  (spread evenly), else the catalog's `target_rows`; `--limit` caps each family.
+- **Resume:** every finished trajectory is checkpointed to `OUT/trajectories*.jsonl`
+  immediately. Re-running the same command skips done scenarios and retries
+  transient failures (`gen_error`, `judge_error`). `--fresh` starts over.
+- **Shards:** `--shard i/N` runs a stable, disjoint slice; `merge --out OUT` combines
+  all shards into `OUT/merged/`.
+
+```bash
+# 8-way Slurm array (CPU-only clients of the GLM server), then merge
+export OUT=ext/out/run1 PER_TASK=50
+JOB=$(sbatch --parsable --array=0-7 --export=ALL,NUM_SHARDS=8 ext/runner/slurm_sgl_array.sh)
+sbatch --dependency=afterok:$JOB --wrap "python -m ext.runner.run merge --out $OUT"
+```
+
 ## Examples (domain-specific, swappable)
 
 `examples/` shows how *particular* domains plug in. None of it is required by
