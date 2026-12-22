@@ -14,18 +14,57 @@ demos). Variety comes from the per-variant seed, which a caller may enrich
 
 from __future__ import annotations
 
+import hashlib
 from collections.abc import Iterator
 
 import pandas as pd
 
 from ext.catalog.compile import REGISTRY_COLUMNS
-from ext.core.agent_adapter import new_scenario_id
 from ext.core.env_contract import Scenario
 from ext.core.prompt_synthesis import synthesize
 
 
 def label_columns(registry: pd.DataFrame) -> list[str]:
     return [c for c in registry.columns if c not in REGISTRY_COLUMNS]
+
+
+def scenario_key(task_id: str, variant: int) -> str:
+    """Deterministic scenario id: the same (task, variant) always maps to the same id.
+
+    This is what makes resume and sharding possible: a restarted or sharded run
+    recomputes the identical id set and can tell which scenarios are already done.
+    """
+    return hashlib.sha1(f"{task_id}#{variant}".encode()).hexdigest()[:16]
+
+
+def shard_of(scenario_id: str, num_shards: int) -> int:
+    """Stable shard assignment by scenario id (uniform, independent of row order)."""
+    return int(scenario_id, 16) % num_shards
+
+
+def plan_targets(
+    registry: pd.DataFrame,
+    per_task: int | None = None,
+    budget: int | None = None,
+    limit: int | None = None,
+) -> pd.DataFrame:
+    """Decide how many scenarios each task family gets.
+
+    Precedence: ``budget`` (a total, spread evenly across the selected rows, any
+    remainder going to the first rows) > ``per_task`` (same count for every row) >
+    the catalog's own ``target_rows``. ``limit`` then caps every row.
+    """
+    df = registry.reset_index(drop=True).copy()
+    n = len(df)
+    if budget is not None and n:
+        base, extra = divmod(int(budget), n)
+        df["target_rows"] = [base + (1 if i < extra else 0) for i in range(n)]
+    elif per_task is not None:
+        df["target_rows"] = int(per_task)
+    if limit is not None:
+        df["target_rows"] = df["target_rows"].clip(upper=int(limit))
+    df["target_rows"] = df["target_rows"].fillna(0).astype(int)
+    return df
 
 
 def expand(registry: pd.DataFrame, limit_per_task: int | None = None) -> Iterator[Scenario]:
@@ -36,7 +75,7 @@ def expand(registry: pd.DataFrame, limit_per_task: int | None = None) -> Iterato
         for variant in range(max(n, 0)):
             yield Scenario(
                 id=str(row["id"]),
-                scenario_id=new_scenario_id(),
+                scenario_id=scenario_key(str(row["id"]), variant),
                 prompt=synthesize(row, variant, labels),
                 sandbox_isolated=bool(row.get("sandbox", False)),
                 labels={k: row.get(k, "") for k in labels},
