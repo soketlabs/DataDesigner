@@ -20,6 +20,12 @@ from ext.core.sampler import label_columns
 from ext.core.trajectory import Trajectory
 
 
+def _pct(df: pd.DataFrame) -> pd.Series:
+    """Percent of target collected; 0 where there is no target (no object-dtype downcast)."""
+    target = df["target_rows"].astype(float)
+    return (df["collected"].astype(float) / target.where(target > 0) * 100).fillna(0.0).round(1)
+
+
 def rollup(registry: pd.DataFrame, trajectories: list[Trajectory]) -> pd.DataFrame:
     collected: dict[str, int] = {}
     for t in trajectories:
@@ -29,7 +35,7 @@ def rollup(registry: pd.DataFrame, trajectories: list[Trajectory]) -> pd.DataFra
     led = registry[[c for c in keep if c in registry.columns]].copy()
     led["collected"] = led["id"].map(collected).fillna(0).astype(int)
     led["remaining"] = (led["target_rows"] - led["collected"]).clip(lower=0)
-    led["pct_done"] = (led["collected"] / led["target_rows"].replace(0, pd.NA) * 100).fillna(0).round(1)
+    led["pct_done"] = _pct(led)
     return led
 
 
@@ -56,5 +62,5 @@ def merge(shards: list[pd.DataFrame]) -> pd.DataFrame:
         base["collected"] = base["collected"] + base["collected_b"]
         base = base.drop(columns=["collected_b"])
     base["remaining"] = (base["target_rows"] - base["collected"]).clip(lower=0)
-    base["pct_done"] = (base["collected"] / base["target_rows"].replace(0, pd.NA) * 100).fillna(0).round(1)
+    base["pct_done"] = _pct(base)
     return base
