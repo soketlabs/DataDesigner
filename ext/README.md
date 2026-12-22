@@ -90,6 +90,35 @@ JOB=$(sbatch --parsable --array=0-7 --export=ALL,NUM_SHARDS=8 ext/runner/slurm_s
 sbatch --dependency=afterok:$JOB --wrap "python -m ext.runner.run merge --out $OUT"
 ```
 
+## Sampling: variety, quality, new tasks
+
+- **Facets:** each variant draws its own specifics (difficulty, organization,
+  industry, region, audience) and the prompt asks for an example built around
+  them. Draws are seeded by scenario id, so resume and sharding reproduce them.
+  `--facets default | none | spec.json`; a catalog label of the same name wins.
+  See `core/facets.py` for the JSON spec format (weights, conditional facets).
+- **Truncation retry:** `--retry-truncated N` (default 1) re-attempts answers cut
+  off by the token budget, and re-runs truncated rows on resume.
+- **Settings guard:** `OUT/run_config.json` records the settings that produced a
+  run; resuming with different facets / model / judge settings is refused.
+- **Placeholder engines:** `agt` and `mlt` are still stubs; their rows are marked
+  `tier=stub` and never count as passed or collected.
+- **Near-duplicates:** `dedup --out OUT` marks passing answers that are too similar
+  (Jaccard of word 5-grams, `--threshold 0.7`) within each task family, keeping the
+  best-scored one; dropped rows stay in the file with `meta.duplicate_of`.
+- **New task families:** `propose-tasks` asks the LLM for new tasks per taxonomy
+  group and validates them (taxonomy values only, valid engine/check, not a copy).
+  Review `proposals.csv`, set `approved=yes`, then `accept-tasks` writes a **new**
+  registry with `GEN/<group>/<hash>` ids.
+
+```bash
+python -m ext.runner.run propose-tasks --registry ext/catalog/registry.parquet \
+  --group-by area_code --group SO --per-group 5 --out ext/out/proposals
+# edit ext/out/proposals/proposals.csv: approved=yes on rows to keep
+python -m ext.runner.run accept-tasks --registry ext/catalog/registry.parquet \
+  --proposals ext/out/proposals/proposals.csv --out ext/catalog/registry_v2
+```
+
 ## Examples (domain-specific, swappable)
 
 `examples/` shows how *particular* domains plug in. None of it is required by

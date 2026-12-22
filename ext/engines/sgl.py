@@ -26,7 +26,28 @@ def _offline_model(prompt: str) -> str:
     return f"[offline-sgl response] addressed: {prompt.splitlines()[0] if prompt else ''}"
 
 
-def run_sgl(scenario: Scenario, grader: str = "rubric", model_fn: ModelFn | None = None) -> Trajectory:
+def run_sgl(
+    scenario: Scenario,
+    grader: str = "rubric",
+    model_fn: ModelFn | None = None,
+    retry_truncated: int = 0,
+) -> Trajectory:
+    """Run one single-turn scenario.
+
+    An answer cut off by the token budget (``tier == "truncated"``) is re-attempted
+    up to ``retry_truncated`` times: sampling is stochastic, so a fresh attempt often
+    finishes. ``meta["attempts"]`` records how many calls were made.
+    """
+    traj = _run_sgl_once(scenario, grader, model_fn)
+    attempts = 1
+    while traj.tier == "truncated" and attempts <= retry_truncated:
+        attempts += 1
+        traj = _run_sgl_once(scenario, grader, model_fn)
+    traj.meta["attempts"] = attempts
+    return traj
+
+
+def _run_sgl_once(scenario: Scenario, grader: str, model_fn: ModelFn | None) -> Trajectory:
     model_fn = model_fn or _offline_model
     try:
         result = model_fn(scenario.prompt)

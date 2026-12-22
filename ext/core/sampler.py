@@ -16,11 +16,13 @@ from __future__ import annotations
 
 import hashlib
 from collections.abc import Iterator
+from typing import Any
 
 import pandas as pd
 
 from ext.catalog.compile import REGISTRY_COLUMNS
 from ext.core.env_contract import Scenario
+from ext.core.facets import draw_facets
 from ext.core.prompt_synthesis import synthesize
 
 
@@ -67,18 +69,35 @@ def plan_targets(
     return df
 
 
-def expand(registry: pd.DataFrame, limit_per_task: int | None = None) -> Iterator[Scenario]:
+def expand(
+    registry: pd.DataFrame,
+    limit_per_task: int | None = None,
+    facets: dict[str, dict[str, Any]] | None = None,
+) -> Iterator[Scenario]:
+    """Fan each task family out into its planned variants.
+
+    ``facets`` is a facet spec (see ``ext.core.facets``); each variant draws its own
+    specifics deterministically from its scenario id. A facet is skipped for rows
+    whose catalog already sets a label of the same name.
+    """
     labels = label_columns(registry)
     for row in registry.to_dict(orient="records"):
         target = int(row.get("target_rows") or 0)
         n = min(target, limit_per_task) if limit_per_task is not None else target
+        catalog_set = {k for k in labels if str(row.get(k, "")).strip() not in ("", "nan")}
         for variant in range(max(n, 0)):
+            sid = scenario_key(str(row["id"]), variant)
+            drawn = draw_facets(sid, facets, skip=catalog_set) if facets else {}
             yield Scenario(
                 id=str(row["id"]),
-                scenario_id=scenario_key(str(row["id"]), variant),
-                prompt=synthesize(row, variant, labels),
+                scenario_id=sid,
+                prompt=synthesize(row, variant, labels, facets=drawn),
                 sandbox_isolated=bool(row.get("sandbox", False)),
                 labels={k: row.get(k, "") for k in labels},
-                inputs={"synthesis": "self-contained", "seed_prompt": str(row.get("prompt", ""))},
+                inputs={
+                    "synthesis": "self-contained",
+                    "seed_prompt": str(row.get("prompt", "")),
+                    "facets": drawn,
+                },
                 meta={"variant": variant, "engine": row.get("engine"), "check": row.get("check")},
             )
