@@ -75,7 +75,22 @@ def _input_clause(labels: dict[str, Any]) -> str:
     )
 
 
-def synthesize(row: dict[str, Any], variant: int, label_keys: list[str]) -> str:
+def _facet_block(facets: dict[str, str] | None) -> str:
+    if not facets:
+        return ""
+    lines = "\n".join(f"- {k}: {v}" for k, v in facets.items())
+    return (
+        "\nScenario specifics (build the input and the answer around these; they must be "
+        f"visible in the example):\n{lines}\n"
+    )
+
+
+def synthesize(
+    row: dict[str, Any],
+    variant: int,
+    label_keys: list[str],
+    facets: dict[str, str] | None = None,
+) -> str:
     """Build a concrete, bounded user prompt for one scenario variant."""
     labels = {k: row.get(k, "") for k in label_keys}
     objective = str(row.get("prompt", "")).strip()
@@ -97,6 +112,7 @@ def synthesize(row: dict[str, Any], variant: int, label_keys: list[str]) -> str:
         f"Objective: {objective}\n"
         f"{action_line}"
         f"{('Attributes:' + chr(10) + attrs + chr(10)) if attrs else ''}"
+        f"{_facet_block(facets)}"
         f"\nInstructions:\n"
         f"1. {_input_clause(labels)}\n"
         f"2. Then complete the objective on exactly that input.\n"
