@@ -24,12 +24,13 @@ import pandas as pd
 from ext.catalog.schema import RESERVED_COLUMNS, Check, Engine, TaxonomySpec
 
 # Canonical registry columns (one row == one task family).
-REGISTRY_COLUMNS = ["id", "prompt", "engine", "check", "sandbox", "target_rows", "collected_rows"]
+REGISTRY_COLUMNS = ["id", "prompt", "engine", "check", "sandbox", "env", "target_rows", "collected_rows"]
 
 _PROMPTY = ("description", "prompt", "task", "instruction", "text", "question", "name", "title")
 _ID_HINTS = ("address", "id", "uid", "key", "code", "cwe")
 _ENGINE_HINTS = ("mode", "engine", "turn")
 _CHECK_HINTS = ("check", "eval", "grader", "grade")
+_ENV_NAMES = {"env", "environment", "env_adapter"}  # exact header names only
 
 
 def read_table(path: str, sheet: str | None = None) -> pd.DataFrame:
@@ -93,13 +94,15 @@ def infer_spec(df: pd.DataFrame) -> TaxonomySpec:
     engine_col = find(_ENGINE_HINTS)
     check_col = find(_CHECK_HINTS)
     prompt_cols = [c for c, lc in lower.items() if any(h in lc for h in _PROMPTY)] or [id_col]
-    used = {id_col, engine_col, check_col, *prompt_cols}
+    env_col = next((c for c, lc in lower.items() if lc in _ENV_NAMES), None)
+    used = {id_col, engine_col, check_col, env_col, *prompt_cols}
     labels = [c for c in df.columns if c not in used and not lower[c].startswith(("target", "sft", "collected", "remaining", "%"))]
     return TaxonomySpec(
         id_column=id_col,
         prompt_columns=prompt_cols,
         engine_column=engine_col,
         check_column=check_col,
+        env_column=env_col,
         label_columns=labels,
     )
 
@@ -124,6 +127,11 @@ def apply_spec(df: pd.DataFrame, spec: TaxonomySpec) -> pd.DataFrame:
         out["sandbox"] = vals.isin(("1", "true", "yes", "isolated")) | vals.str.startswith("off")
     else:
         out["sandbox"] = False
+    if spec.env_column and spec.env_column in src.columns:
+        env = src[spec.env_column].fillna("").astype(str).str.strip()
+        out["env"] = env.where(env.str.lower() != "nan", "")
+    else:
+        out["env"] = ""
     out["target_rows"] = _as_int(src, spec.target_column)
     out["collected_rows"] = _as_int(src, spec.collected_column)
 

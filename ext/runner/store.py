@@ -26,7 +26,8 @@ from typing import Any
 from ext.core.trajectory import Trajectory
 
 # Transient failures worth re-running on resume (endpoint down / judge hiccup).
-DEFAULT_RETRY_TIERS = frozenset({"gen_error", "judge_error"})
+# agent_error: the agent run produced no usable turn (LLM unreachable / crashed).
+DEFAULT_RETRY_TIERS = frozenset({"gen_error", "judge_error", "agent_error"})
 
 
 class TrajectoryStore:

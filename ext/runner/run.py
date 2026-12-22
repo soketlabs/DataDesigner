@@ -36,7 +36,9 @@ import pandas as pd
 from ext.catalog.compile import compile_catalog, validate
 from ext.core import ledger as ledger_mod
 from ext.core import task_gen
+from ext.core.agent_adapter import EchoPolicy, LoopPolicy, Policy
 from ext.core.classify import Classifier
+from ext.core.env_contract import EnvAdapter
 from ext.core.dedup import mark_near_duplicates
 from ext.core.facets import load_facets
 from ext.core.prompt_synthesis import DEFAULT_SYSTEM
@@ -50,6 +52,7 @@ from ext.engines.llm_model import ModelConfigError, make_llm_model_fn
 from ext.engines.mlt import run_mlt
 from ext.engines.sgl import run_sgl
 from ext.envs.mock_echo import MockEchoEnv
+from ext.envs.patch_env import PatchTaskEnv
 from ext.runner.store import DEFAULT_RETRY_TIERS, TrajectoryStore
 
 
@@ -138,7 +141,42 @@ def _run_config(args: argparse.Namespace, facet_spec: dict) -> dict:
         "judge_model": args.judge_model,
         "judge_model_name": judge_name if args.judge_model == "llm" else "",
         "pass_threshold": args.pass_threshold if args.judge_model == "llm" else None,
+        "agent": args.agent,
+        "agent_model": os.environ.get("LLM_MODEL", "") if args.agent == "loop" else "",
+        "agent_timeout": args.agent_timeout if args.agent == "loop" else None,
     }
+
+
+# Environment adapters that a catalog row can name in its ``env`` column.
+ENV_ADAPTERS = {"patch": PatchTaskEnv}
+
+
+def _env_specs(df: pd.DataFrame) -> list[str]:
+    """Distinct non-empty ``env`` values of the agentic rows in the plan."""
+    if "env" not in df.columns:
+        return []
+    agt = df[df["engine"].astype(str) == "agt"]
+    vals = agt["env"].fillna("").astype(str).str.strip()
+    return sorted({v for v in vals if v and v.lower() != "nan"})
+
+
+def _build_envs(df: pd.DataFrame, workspace_root: str | None) -> dict[str, EnvAdapter]:
+    """Instantiate every environment the plan needs, failing fast on bad catalog values."""
+    envs: dict[str, EnvAdapter] = {}
+    problems = []
+    for spec in _env_specs(df):
+        name, _, arg = spec.partition(":")
+        cls = ENV_ADAPTERS.get(name.strip())
+        if cls is None:
+            problems.append(f"{spec!r}: unknown environment {name!r} (known: {sorted(ENV_ADAPTERS)})")
+            continue
+        try:
+            envs[spec] = cls(arg.strip(), workspace_root=workspace_root)
+        except ValueError as exc:
+            problems.append(f"{spec!r}: {exc}")
+    if problems:
+        raise SystemExit("error: bad env values in the catalog:\n  " + "\n  ".join(problems))
+    return envs
 
 
 def _check_run_config(out: Path, config: dict, overwrite: bool, has_records: bool) -> None:
@@ -210,7 +248,20 @@ def cmd_generate(args: argparse.Namespace) -> None:
         flush=True,
     )
 
-    env = MockEchoEnv()
+    mock_env = MockEchoEnv()
+    envs = _build_envs(df, args.workspace_root)
+    policy: Policy = EchoPolicy()
+    if args.agent == "loop" and envs:
+        if os.environ.get("DATAGEN_SANDBOXED") != "1" and not args.allow_host_execution:
+            raise SystemExit(
+                "error: --agent loop runs LLM-written shell commands. Run it inside the agent "
+                "container (ext/runner/run_in_agent_container.sh sets DATAGEN_SANDBOXED=1), or pass "
+                "--allow-host-execution if you really intend to run it on this machine."
+            )
+        try:
+            policy = LoopPolicy(loop_bin=args.loop_bin, timeout=args.agent_timeout)
+        except ValueError as exc:
+            raise SystemExit(f"error: {exc}") from None
     classifier = Classifier(registry)
     rowmap = df.set_index("id").to_dict(orient="index")
 
@@ -238,14 +289,26 @@ def cmd_generate(args: argparse.Namespace) -> None:
         rt = route(r["engine"], r["check"], bool(r.get("sandbox", False)))
         if rt.grader == "expert":
             return None  # human review — not auto-generated
-        if rt.engine in ("agt", "mlt"):
-            # These engines are still placeholders (mock env + scripted agent, canned
-            # dialogue). Their output is not training data: mark it so it can never
-            # count as passed or collected, until real engines replace them.
-            if rt.engine == "agt":
-                traj = run_agt(scenario, env, authorization="demo-engagement")
-            else:
-                traj = run_mlt(scenario)
+        if rt.engine == "agt":
+            env_spec = str(r.get("env") or "").strip()
+            env = envs.get(env_spec)
+            real = env is not None and isinstance(policy, LoopPolicy)
+            traj = run_agt(
+                scenario,
+                env or mock_env,
+                policy=policy if env is not None else EchoPolicy(),
+                max_steps=40,
+                authorization=args.authorization,
+            )
+            traj.meta["env"] = env_spec or "mock"
+            if not real:
+                # Placeholder path (mock env and/or scripted agent): never training data.
+                traj.passed, traj.reward, traj.tier = False, 0.0, "stub"
+                traj.meta["stub"] = True
+            return classifier.label(traj)
+        if rt.engine == "mlt":
+            # Multi-turn is still a placeholder (canned dialogue): never training data.
+            traj = run_mlt(scenario)
             traj.passed, traj.reward, traj.tier = False, 0.0, "stub"
             traj.meta["stub"] = True
             traj.meta["facets"] = scenario.inputs.get("facets", {})
@@ -417,6 +480,16 @@ def main() -> None:
                            help="run only shard i of N, as 'i/N' (0-based); e.g. a Slurm array index")
             s.add_argument("--fresh", action="store_true",
                            help="discard this shard's existing checkpoint instead of resuming")
+            s.add_argument("--agent", choices=["echo", "loop"], default="echo",
+                           help="agentic rows: 'echo' scripted placeholder (default) or the real 'loop' agent")
+            s.add_argument("--loop-bin", default=None, help="path to the loop binary (default: $LOOP_BIN)")
+            s.add_argument("--agent-timeout", type=int, default=1800, help="seconds per agent episode")
+            s.add_argument("--workspace-root", default=None,
+                           help="where episode workspaces are created (default: $DATAGEN_WORKSPACE or /workspace)")
+            s.add_argument("--allow-host-execution", action="store_true",
+                           help="allow --agent loop outside the agent container (it runs LLM-written commands)")
+            s.add_argument("--authorization", default=None,
+                           help="engagement id required by environments that need authorization")
             s.add_argument("--facets", default="default",
                            help="per-variant specifics: 'default', 'none', or a JSON facet-spec path")
             s.add_argument("--retry-truncated", type=int, default=1,

@@ -21,7 +21,18 @@ import re
 from collections.abc import Callable
 from typing import Any
 
-from data_designer.config.column_configs import Score
+try:  # Prefer DataDesigner's own Score so rubrics drop straight into LLMJudgeColumnConfig.
+    from data_designer.config.column_configs import Score
+except ImportError:  # e.g. inside the agent container, where DataDesigner is not installed
+    from dataclasses import dataclass as _dataclass
+
+    @_dataclass
+    class Score:  # type: ignore[no-redef]
+        """Same fields as data_designer.config.column_configs.Score."""
+
+        name: str
+        description: str
+        options: dict[int | str, str]
 
 from ext.core.env_contract import Grade
 from ext.core.trajectory import Trajectory
