@@ -1,17 +1,18 @@
-"""Generate a sample dataset with Data Designer using the cluster's GLM-5.3 endpoint.
+"""Generate a sample dataset with Data Designer using an OpenAI-compatible LLM endpoint.
 
 Covers every column type usable with a chat-only LLM:
   sampler (all sampler types except PERSON/Nemotron which needs a dataset download),
   seed-dataset, expression, llm-text, llm-code, llm-structured, llm-judge,
   validation (code + local callable), custom.
-Embedding and image columns are skipped: GLM-5.3 is a chat model only.
+Embedding and image columns are skipped: the target model is assumed to be chat-only.
 
-Run:  .venv-sample/bin/python sample_glm/generate_sample.py
+Run:  LLM_ENDPOINT=http://host:port/v1 LLM_MODEL=<model-id> .venv-sample/bin/python sample_llm/generate_sample.py
 """
 
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 from typing import Literal
 
@@ -22,20 +23,22 @@ import data_designer.config as dd
 from data_designer.interface import DataDesigner
 
 OUT_DIR = Path(__file__).parent
-ENDPOINT = "http://soketlab-slurm008:30000/v1"
+ENDPOINT = os.environ["LLM_ENDPOINT"]  # OpenAI-compatible base URL, e.g. http://host:port/v1
+MODEL = os.environ["LLM_MODEL"]  # model id served at ENDPOINT
+API_KEY = os.environ.get("LLM_API_KEY", "EMPTY")
 NUM_RECORDS = 5
 
-provider = dd.ModelProvider(name="cluster-glm", endpoint=ENDPOINT, provider_type="openai", api_key="EMPTY")
-glm = dd.ModelConfig(
-    alias="glm",
-    model="GLM-5.3",
-    provider="cluster-glm",
+provider = dd.ModelProvider(name="cluster-llm", endpoint=ENDPOINT, provider_type="openai", api_key=API_KEY)
+llm = dd.ModelConfig(
+    alias="llm",
+    model=MODEL,
+    provider="cluster-llm",
     inference_parameters=dd.ChatCompletionInferenceParams(
         temperature=0.8, top_p=0.95, max_tokens=4096, max_parallel_requests=4, timeout=600
     ),
 )
 
-builder = dd.DataDesignerConfigBuilder(model_configs=[glm])
+builder = dd.DataDesignerConfigBuilder(model_configs=[llm])
 
 # ---------------- Seed dataset (seed-dataset columns) ----------------
 seed_df = pd.DataFrame(
@@ -94,7 +97,7 @@ builder.add_column(
 builder.add_column(
     dd.LLMTextColumnConfig(
         name="task_description",
-        model_alias="glm",
+        model_alias="llm",
         prompt=(
             "Write a concise ({{ difficulty }}) programming task, 2-3 sentences, about '{{ seed_topic }}' "
             "in the {{ domain }}/{{ sub_domain }} area. Only output the task text."
@@ -108,7 +111,7 @@ builder.add_column(
 builder.add_column(
     dd.LLMCodeColumnConfig(
         name="solution_code",
-        model_alias="glm",
+        model_alias="llm",
         code_lang=dd.CodeLang.PYTHON,
         prompt="Write a short, self-contained {{ seed_language_hint }} solution for this task:\n{{ task_description }}",
     )
@@ -126,7 +129,7 @@ class TaskMetadata(BaseModel):
 builder.add_column(
     dd.LLMStructuredColumnConfig(
         name="task_metadata",
-        model_alias="glm",
+        model_alias="llm",
         output_format=TaskMetadata,
         prompt="Describe this task and solution.\nTask: {{ task_description }}\nCode:\n{{ solution_code }}",
     )
@@ -136,7 +139,7 @@ builder.add_column(
 builder.add_column(
     dd.LLMJudgeColumnConfig(
         name="quality_judgement",
-        model_alias="glm",
+        model_alias="llm",
         prompt="Evaluate the solution.\nTask: {{ task_description }}\nCode:\n{{ solution_code }}",
         scores=[
             dd.Score(
@@ -203,13 +206,13 @@ builder.add_column(dd.CustomColumnConfig(name="code_stats", generator_function=c
 
 if __name__ == "__main__":
     designer = DataDesigner(artifact_path=OUT_DIR / "artifacts", model_providers=[provider])
-    results = designer.create(builder, num_records=NUM_RECORDS, dataset_name="glm_all_columns")
+    results = designer.create(builder, num_records=NUM_RECORDS, dataset_name="llm_all_columns")
     df = results.load_dataset()
 
-    out_json = OUT_DIR / "glm_sample_dataset.json"
+    out_json = OUT_DIR / "llm_sample_dataset.json"
     records = json.loads(df.to_json(orient="records", date_format="iso", default_handler=str))
     out_json.write_text(json.dumps(records, indent=2, ensure_ascii=False))
-    results.export(OUT_DIR / "glm_sample_dataset.jsonl")
+    results.export(OUT_DIR / "llm_sample_dataset.jsonl")
     (OUT_DIR / "config.json").write_text(json.dumps(builder.build().model_dump(mode="json", exclude={"seed_config"}), indent=2, default=str))
     print(f"Wrote {len(df)} records, {len(df.columns)} columns -> {out_json}")
     print(list(df.columns))

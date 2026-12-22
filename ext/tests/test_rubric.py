@@ -6,7 +6,7 @@ import json
 
 from ext.core.rubric import DEFAULT_RUBRIC, grade_rubric, normalize, parse_judge_output
 from ext.core.trajectory import Trajectory
-from ext.engines.glm_model import ModelResult
+from ext.engines.llm_model import ModelResult
 
 
 def _traj(answer: str) -> Trajectory:
@@ -59,7 +59,7 @@ def test_judge_error_is_a_failed_grade_not_a_crash():
 
 def test_sgl_generation_error_is_a_failed_trajectory_not_a_crash():
     from ext.core.env_contract import Scenario
-    from ext.engines.glm_model import ModelCallError
+    from ext.engines.llm_model import ModelCallError
     from ext.engines.sgl import run_sgl
 
     def down(prompt):

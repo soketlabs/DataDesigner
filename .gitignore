@@ -128,3 +128,7 @@ ext/catalog/registry.*
 datadesigner.txt
 # Local code-analysis tool output
 .ua/
+# sample_llm generated outputs (re-create with sample_llm/generate_sample.py)
+sample_llm/config.json
+sample_llm/artifacts/
+sample_llm/*_sample_dataset.json*

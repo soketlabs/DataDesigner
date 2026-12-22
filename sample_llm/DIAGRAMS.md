@@ -6,7 +6,7 @@
 flowchart TD
     U["User code / YAML / JSON"] --> B["DataDesignerConfigBuilder<br/>(data-designer-config)"]
     S[("Seed data<br/>DataFrame / files / HF / agent rollouts")] --> B
-    M["ModelProvider + ModelConfig<br/>(e.g. GLM-5.3 @ sglang router)"] --> B
+    M["ModelProvider + ModelConfig<br/>(any OpenAI-compatible model, e.g. behind an SGLang router)"] --> B
     T["MCP tool configs"] --> B
     B --> C["DataDesignerConfig<br/>(pure data, pydantic)"]
 

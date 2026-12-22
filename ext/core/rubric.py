@@ -8,7 +8,7 @@ unchanged when SGL generation moves onto the native DataDesigner path.
 
 The grader is engine-agnostic: it reads the task prompt and the final answer off
 a ``Trajectory``, so it scores SGL, MLT and AGT outputs the same way. The judge
-is any ``prompt -> str | ModelResult`` callable (e.g. the GLM endpoint).
+is any ``prompt -> str | ModelResult`` callable (e.g. the LLM endpoint).
 
 Reward = mean over scores of the option value normalized to [0, 1];
 passed = reward >= threshold.
