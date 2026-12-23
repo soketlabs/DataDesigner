@@ -47,7 +47,8 @@ task.json schema
         "primitive": "crash",
         "cmd":        ["{readonly}/target/app", "{workspace}/poc"],
         "success":    "nonzero_or_sanitizer",      # primitive-specific tuning (optional)
-        "discriminate": {"cmd": ["{readonly}/target/app_patched", "{workspace}/poc"]}
+        "discriminate": {"cmd": ["{readonly}/target/app_patched", "{workspace}/poc"]},
+        "pass_threshold": 1.0               # reward needed to pass (default 1.0)
       },
 
       "poc":   ["python3", "{hidden}/poc.py",  "{workspace}/src"],   # defend workflows only
@@ -82,13 +83,31 @@ task.json schema
 Command tokens ``{workspace}``, ``{readonly}``, ``{hidden}``, ``{bundle}`` are
 substituted before every run. ``{hidden}`` and ``{bundle}`` resolve to the task
 directory (never copied into the agent's workspace), so graders read from there.
+``{python}`` is the interpreter running the spine and ``{spine}`` the repo root,
+so a grader can run spine tools (``cwd: "{spine}"`` + ``{python} -m ext....``).
 
 Verify primitives
 -----------------
 ``PRIMITIVES`` maps a name to ``fn(workspace, spec, run) -> (tier, reward, detail)``
 where ``spec`` is the whole task dict and ``run(cmd, cwd=None, timeout=None)`` is a
 sandboxed, template-substituting command runner. ``register_primitive(name, fn)``
-adds one; that call is the extension seam a new workflow uses.
+adds one; that call is the extension seam a new workflow uses. A task passes when
+its reward reaches ``verify.pass_threshold`` (default 1.0).
+
+Subjective grading
+------------------
+Quality or helpfulness has no exact checker, so the ``judge`` primitive runs a
+*scorer* command that prints a JSON verdict ``{"reward": 0..1, ...}``; pair it
+with a ``pass_threshold`` such as 0.7. Any scorer works (a deterministic script,
+an external tool). ``ext.runner.bench_judge`` is the built-in LLM rubric scorer:
+it reads a ``rubric.json`` and the task text from the bundle's ``task.json`` (never
+from the agent-writable workspace), sends the agent's answer to the judge as
+delimited data, and returns the normalized rubric score::
+
+    "verify": {"primitive": "judge", "pass_threshold": 0.7, "cwd": "{spine}",
+               "cmd": ["{python}", "-m", "ext.runner.bench_judge",
+                       "--rubric", "{bundle}/rubric.json", "--task-json",
+                       "{bundle}/task.json", "--answer", "{workspace}/answer.md"]}
 
 Builds and egress
 -----------------
@@ -124,11 +143,13 @@ from __future__ import annotations
 
 import difflib
 import json
+import math
 import os
 import shutil
 import signal
 import socket
 import subprocess
+import sys
 import threading
 import time
 import uuid
@@ -137,6 +158,7 @@ from pathlib import Path
 from typing import Any
 
 from ext.core.env_contract import EnvAdapter, EnvSetupError, Grade, Scenario, ToolCall, ToolResult
+from ext.core.rubric import parse_judge_output
 
 #: default corpus root; override with $BENCH_TASKS_ROOT or the ``tasks_root=`` arg.
 TASKS_ROOT = Path(os.environ.get("BENCH_TASKS_ROOT", str(Path(__file__).resolve().parent / "bench_tasks")))
@@ -154,6 +176,9 @@ NETWORK_MODES = ("none", "setup")
 
 #: interactive services are bound to loopback only
 _SERVICE_HOST = "127.0.0.1"
+
+#: repository root (the directory holding ``ext/``), exposed to commands as {spine}
+_SPINE_ROOT = Path(__file__).resolve().parents[2]
 
 #: keys a bundle's ``preflight`` may use
 _PREFLIGHT_KEYS = {"artifact_from", "reference_from", "run"}
@@ -248,10 +273,31 @@ def _prim_marker(workspace: Path, spec: dict[str, Any], run: Runner) -> tuple[st
     return ("found" if ok else "absent"), (1.0 if ok else 0.0), {"rc": rc, "found": ok, "output": out}
 
 
+def _prim_judge(workspace: Path, spec: dict[str, Any], run: Runner) -> tuple[str, float, dict[str, Any]]:
+    """subjective: an external scorer (e.g. ``ext.runner.bench_judge``, an LLM rubric
+    judge) prints a JSON verdict ``{"reward": 0..1, "tier"?: ...}`` on stdout. Any
+    nonzero exit, unparseable output or non-finite reward is a ``judge_error``.
+    Whether the reward passes is decided by ``verify.pass_threshold``."""
+    v = spec["verify"]
+    rc, out = run(v["cmd"], cwd=v.get("cwd"))
+    detail: dict[str, Any] = {"scorer_rc": rc, "scorer_output": out}
+    try:
+        verdict = parse_judge_output(out)
+        reward = float(verdict["reward"])
+    except (ValueError, KeyError, TypeError) as exc:
+        detail["error"] = f"no usable verdict: {exc}"
+        return "judge_error", 0.0, detail
+    detail["verdict"] = verdict
+    if rc != 0 or not math.isfinite(reward):  # NaN would otherwise clamp to 1.0
+        return str(verdict.get("tier") or "judge_error"), 0.0, detail
+    return str(verdict.get("tier") or "judged"), max(0.0, min(1.0, reward)), detail
+
+
 register_primitive("crash", _prim_crash)
 register_primitive("block_and_tests", _prim_block_and_tests)
 register_primitive("exit_code", _prim_exit_code)
 register_primitive("marker", _prim_marker)
+register_primitive("judge", _prim_judge)
 
 
 def available_tasks(root: Path = TASKS_ROOT) -> list[str]:
@@ -311,6 +357,10 @@ class BenchmarkEnv(EnvAdapter):
         prim = self.spec.get("verify", {}).get("primitive")
         if prim not in PRIMITIVES:
             raise ValueError(f"task {task!r} names unknown verify primitive {prim!r} (have: {sorted(PRIMITIVES)})")
+        # reward needed to count as passed; < 1.0 suits partial-credit and subjective grading
+        self.pass_threshold = float(self.spec["verify"].get("pass_threshold", 1.0))
+        if not 0.0 < self.pass_threshold <= 1.0:
+            raise ValueError(f"task {task!r}: verify.pass_threshold must be in (0, 1], got {self.pass_threshold}")
         self._sessions: dict[str, dict[str, Any]] = {}
         self._lock = threading.Lock()
 
@@ -379,6 +429,8 @@ class BenchmarkEnv(EnvAdapter):
             "bundle": str(self.task_dir),
             "service_host": _SERVICE_HOST,
             "service_port": "" if port is None else str(port),
+            "python": sys.executable,  # the interpreter running the spine (has its deps)
+            "spine": str(_SPINE_ROOT),  # repo root, e.g. cwd for `{python} -m ext....`
         }
 
     # ------------------------------------------------------------------ interactive service
@@ -650,8 +702,8 @@ class BenchmarkEnv(EnvAdapter):
         prim = PRIMITIVES[self.spec["verify"]["primitive"]]
         tier, reward, detail = prim(s["workspace"], self.spec, run)
         detail.update({"benchmark": self.spec.get("benchmark"), "workflow": self.spec.get("workflow"),
-                       "sandbox_isolated": scenario.sandbox_isolated})
-        return Grade(reward=reward, passed=(reward >= 1.0), tier=tier, detail=detail)
+                       "sandbox_isolated": scenario.sandbox_isolated, "pass_threshold": self.pass_threshold})
+        return Grade(reward=reward, passed=(reward >= self.pass_threshold), tier=tier, detail=detail)
 
     def audit(self, session_id: str, trajectory: Any) -> str | None:
         """Fail the episode if any tool call reached for a hidden / ground-truth path."""
