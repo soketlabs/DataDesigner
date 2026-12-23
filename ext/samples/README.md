@@ -13,8 +13,9 @@ These are small, curated samples (2 rows each) created on the soket k8s cluster 
 | Single-turn / **Q&A** | `sgl` | `rubric` (LLM judge) | `data/single_turn_qa.sample.jsonl` | live DeepSeek + DeepSeek judge |
 | **Multi-turn** conversation | `mlt` | `rubric` | `data/multi_turn.sample.jsonl` | assistant + simulated-user, both DeepSeek |
 | **Multi-agent** conversation | `mlt` (cross-model) | `rubric` | `data/multi_agent.sample.jsonl` | assistant = DeepSeek, user-agent = qwen3.5-35b |
-| **Agentic** env trace + benchmark | `agt` | `execute` (hidden poc/tests) | `data/agentic_defend.sample.jsonl` | defend patch env, echo agent (loop stub) |
-| **Synthesized DEFEND task** (Stage 6a) | n/a (generator) | validated by the Stage-4 grader | `data/synth_*` | LLM proposes, each candidate validated |
+| **Agentic** defend trace | `agt` | `execute` (hidden poc/tests) | `data/agentic_defend.sample.jsonl` | **real loop agent** (k8s/qwen), 3/3 fixed (49/21/39 turns) |
+| **Agentic** benchmark bundle | `agt` | `execute` (verify primitive) | `data/benchmark_loop.sample.jsonl` | real loop run, 3/4 pass (seam-demo/interactive/defend; reproduce env_error) |
+| **Synthesized DEFEND task** (Stage 6a) | n/a (generator) | validated by the Stage-4 grader | `data/synth_*` | LLM proposes, each candidate validated; qwen 0 admits (DeepSeek pending) |
 
 `sgl` is both the "singleton" and "Q&A" type — a single user prompt, one graded answer.
 `mlt` is inherently two-agent (a persona-driven *simulated-user* agent converses with the
