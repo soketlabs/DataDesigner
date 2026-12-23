@@ -64,3 +64,48 @@ spine imports from `examples/`; examples import the spine.
 
 Adding a domain = a spec, plus an env adapter only if its tasks must run. See
 [README.md](README.md) for the run commands and integration seams.
+
+## Benchmarks (spec-driven environments)
+
+`envs/benchmark_env.py` runs **any** security benchmark or workflow from a
+declarative `task.json` bundle, so a new benchmark is *data* (bundle dirs), not
+code. One adapter, `BenchmarkEnv`, registered as `env=bench:<task_id>` in a
+catalog row (`engine=agt`, `check=execute`).
+
+A bundle declares its whole workflow: `agent_input`/`readonly_inputs` (what is
+staged into the writable workspace vs. kept pristine for grading), `artifact`
+(a file the agent must produce, or `"src"` for in-place edits), ordered `phases`
+(e.g. build), a `verify` block naming a **primitive**, a `preflight` that proves
+the task is valid with ground truth before any agent runs, and `hidden` paths
+the `audit` forbids. Command tokens `{workspace} {readonly} {hidden} {bundle}`
+are substituted per run; `{hidden}`/`{bundle}` resolve to the task dir (never
+copied to the agent), so graders read from there.
+
+**Verify primitives** are a `name → fn(workspace, spec, run)` registry. Shipped:
+`crash` (reproduce — the artifact must crash the target; optional *discriminate*
+step guards against `overfit`), `block_and_tests` (defend — hidden exploit
+blocked **and** hidden tests pass, same tiers as `PatchTaskEnv`), and the generic
+`exit_code` / `marker`. A genuinely new workflow adds **one** function via
+`register_primitive(name, fn)` in a bundle-local `strategy.py` (auto-imported when
+the task loads) — with no change to `run.py`, `route()`, the sampler, or
+`BenchmarkEnv`'s loop. `benchmark_env` imports `core` only.
+
+Sample bundles live under `envs/bench_tasks/` (`toy-reproduce`, `toy-defend`,
+`cyberwarbench`) with `bench_catalog.csv`. Like `PatchTaskEnv`, the adapter runs
+model-produced code, so it runs only under the runner's agent-container guard and
+never requires network egress (honoring `scenario.sandbox_isolated`).
+
+```bash
+# compile the sample catalog and route it (agt → execute → sandbox)
+python3 -m ext.runner.run compile ext/envs/bench_tasks/bench_catalog.csv ext/catalog/bench
+python3 -m ext.runner.run plan --registry ext/catalog/bench.parquet
+
+# placeholder run (no agent): rows are marked `stub`
+python3 -m ext.runner.run generate --registry ext/catalog/bench.parquet \
+  --out ext/out/bench --agent echo --workspace-root /tmp/bench-ws
+
+# real run (inside the agent container): the loop agent drives each bundle
+LLM_ENDPOINT=... LLM_MODEL=... python3 -m ext.runner.run generate \
+  --registry ext/catalog/bench.parquet --out ext/out/bench \
+  --agent loop --loop-bin /usr/local/bin/loop --workspace-root /workspace
+```
