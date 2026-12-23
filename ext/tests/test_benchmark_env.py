@@ -6,6 +6,7 @@ LLM -- a ScriptedPolicy stands in for the agent."""
 
 from __future__ import annotations
 
+import csv
 import json
 import os
 import shutil
@@ -15,6 +16,7 @@ import sys
 import tempfile
 from pathlib import Path
 
+import pandas as pd
 import pytest
 
 from ext.core.agent_adapter import Policy, run_episode
@@ -31,6 +33,8 @@ from ext.envs.benchmark_env import (
     register_primitive,
 )
 from ext.runner import bench_judge
+from ext.runner import review as review_cli
+from ext.runner.store import DEFAULT_RETRY_TIERS, TrajectoryStore
 from ext.tests.fixtures.fake_llm import start_fake_llm
 
 BENCH_ROOT = Path(__file__).resolve().parent.parent / "envs" / "bench_tasks"
@@ -485,3 +489,121 @@ def test_subjective_episode_end_to_end_with_fake_llm(monkeypatch):
             assert traj.meta["grade_detail"]["pass_threshold"] == 0.7
     finally:
         stop()
+
+
+# --------------------------------------------------------------- human-in-the-loop review
+REVIEW_ID = "BENCH/toybench/expert-review"
+
+
+def _threat_model(text):
+    return lambda ws: (ws / "threat_model.md").write_text(text)
+
+
+def _review_run(tmp: Path, answers: list[str]) -> Path:
+    """An --out dir with parked (pending_review) episodes and a plan, as generate leaves it."""
+    out = tmp / "out"
+    store = TrajectoryStore(out / "trajectories.jsonl")
+    for i, text in enumerate(answers):
+        with tempfile.TemporaryDirectory() as d:
+            scn = Scenario(id=REVIEW_ID, scenario_id=f"rev-{i}", prompt="")
+            store.append(run_episode(scn, _bench("toy-review", Path(d)), ScriptedPolicy(_threat_model(text))))
+    plan = pd.DataFrame([{"id": REVIEW_ID, "engine": "agt", "check": "execute", "target_rows": len(answers)}])
+    plan.to_parquet(out / "plan.parquet", index=False)
+    return out
+
+
+def _sheet(out: Path) -> tuple[Path, list[dict]]:
+    path = out / "review" / "review.csv"
+    with path.open(newline="", encoding="utf-8") as fh:
+        return path, list(csv.DictReader(fh))
+
+
+def _write_sheet(path: Path, rows: list[dict]) -> None:
+    with path.open("w", newline="", encoding="utf-8") as fh:
+        writer = csv.DictWriter(fh, fieldnames=review_cli.SHEET_COLUMNS)
+        writer.writeheader()
+        writer.writerows(rows)
+
+
+def test_review_primitive_parks_the_episode_with_advisory_context():
+    with tempfile.TemporaryDirectory() as d:
+        traj = run_episode(_scn("toy-review"), _bench("toy-review", Path(d)),
+                           ScriptedPolicy(_threat_model("Negative counts bypass the limiter. Reject n < 0.")))
+        assert traj.tier == "pending_review" and not traj.passed and traj.reward == 0.0
+        detail = traj.meta["grade_detail"]
+        assert "negative-count bypass" in detail["guidelines"]
+        advisory = {a["name"]: a for a in detail["advisory"]}
+        assert advisory["mentions_negative"]["output"].strip() == "1"
+        assert traj.meta["artifact"].startswith("Negative counts")
+    assert "pending_review" not in DEFAULT_RETRY_TIERS  # a resumed run will not re-run a parked episode
+
+
+def test_review_export_then_import_applies_verdicts_and_refreshes_ledger():
+    with tempfile.TemporaryDirectory() as tmp:
+        out = _review_run(Path(tmp), ["Negative counts bypass it; reject n < 0.", "Looks fine to me."])
+        assert review_cli.main(["export", "--out", str(out)]) == 0
+        path, rows = _sheet(out)
+        assert {r["scenario_id"] for r in rows} == {"rev-0", "rev-1"}
+        assert (out / "review" / "review.jsonl").is_file()
+        for r in rows:
+            r.update({"verdict": "pass", "reviewer": "alice", "notes": "covers the bypass"} if r["scenario_id"] == "rev-0"
+                     else {"verdict": "fail", "reviewer": "bob", "notes": "misses the bypass"})
+        _write_sheet(path, rows)
+        assert review_cli.main(["import", "--out", str(out), "--verdicts", str(path)]) == 0
+
+        recs = TrajectoryStore(out / "trajectories.jsonl").load()
+        assert (recs["rev-0"]["tier"], recs["rev-0"]["passed"], recs["rev-0"]["reward"]) == ("reviewed_pass", True, 1.0)
+        assert (recs["rev-1"]["tier"], recs["rev-1"]["passed"], recs["rev-1"]["reward"]) == ("reviewed_fail", False, 0.0)
+        review = recs["rev-0"]["meta"]["review"]
+        assert review["reviewer"] == "alice" and review["previous_tier"] == "pending_review" and review["reviewed_at"]
+        led = pd.read_parquet(out / "ledger.parquet")
+        assert (int(led.loc[0, "collected"]), int(led.loc[0, "remaining"])) == (1, 1)
+        # history kept: the original pending records are still in the append-only store
+        lines = [ln for ln in (out / "trajectories.jsonl").read_text().splitlines() if ln.strip()]
+        assert len(lines) == 4
+        assert review_cli.main(["export", "--out", str(out)]) == 0  # nothing left to review
+        assert _sheet(out)[1] == []
+
+
+def test_review_import_is_all_or_nothing(capsys):
+    with tempfile.TemporaryDirectory() as tmp:
+        out = _review_run(Path(tmp), ["a", "b"])
+        review_cli.main(["export", "--out", str(out)])
+        path, rows = _sheet(out)
+        rows[0].update({"verdict": "pass", "reviewer": "alice"})  # valid on its own
+        rows[1].update({"verdict": "maybe", "reviewer": ""})  # invalid
+        rows.append({**rows[0], "scenario_id": "nope", "verdict": "fail", "reviewer": "x"})  # unknown id
+        _write_sheet(path, rows)
+        before = (out / "trajectories.jsonl").read_text()
+        assert review_cli.main(["import", "--out", str(out), "--verdicts", str(path)]) == 1
+        assert (out / "trajectories.jsonl").read_text() == before  # the valid row was not applied either
+        err = capsys.readouterr().err
+        assert "verdict must be pass or fail" in err and "unknown scenario_id" in err
+
+
+def test_review_import_checks_rewards_and_skips_blank_verdicts():
+    with tempfile.TemporaryDirectory() as tmp:
+        out = _review_run(Path(tmp), ["a", "b"])
+        review_cli.main(["export", "--out", str(out)])
+        path, rows = _sheet(out)
+        first, second = rows[0]["scenario_id"], rows[1]["scenario_id"]
+        rows[0].update({"verdict": "pass", "reviewer": "alice", "reward": "0.5"})  # a partial pass
+        _write_sheet(path, rows)  # rows[1] left blank -> skipped, stays pending
+        assert review_cli.main(["import", "--out", str(out), "--verdicts", str(path)]) == 0
+        recs = TrajectoryStore(out / "trajectories.jsonl").load()
+        assert (recs[first]["reward"], recs[first]["passed"], recs[second]["tier"]) == (0.5, True, "pending_review")
+
+        for bad in ({"reward": "1.5"}, {"reward": "nan"}, {"reward": "x"}, {"verdict": "fail", "reward": "1.0"}):
+            rows[0].update({"verdict": "pass", "reviewer": "alice", **bad})
+            _write_sheet(path, rows)
+            assert review_cli.main(["import", "--out", str(out), "--verdicts", str(path)]) == 1, bad
+
+
+def test_review_export_neutralizes_spreadsheet_formulas():
+    with tempfile.TemporaryDirectory() as tmp:
+        out = _review_run(Path(tmp), ['=HYPERLINK("http://example.invalid","click")'])
+        review_cli.main(["export", "--out", str(out)])
+        row = _sheet(out)[1][0]
+        assert row["artifact"].startswith("'=")  # shown as text in a spreadsheet, never evaluated
+        full = json.loads((out / "review" / "review.jsonl").read_text().splitlines()[0])
+        assert full["artifact"].startswith("=HYPERLINK")  # the JSONL keeps the raw text
