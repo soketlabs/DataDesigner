@@ -35,12 +35,12 @@ from pathlib import Path
 import pandas as pd
 
 from ext.catalog.compile import compile_catalog, validate
-from ext.core import ledger as ledger_mod
 from ext.core import env_gen, task_gen
+from ext.core import ledger as ledger_mod
 from ext.core.agent_adapter import EchoPolicy, LoopPolicy, Policy
 from ext.core.classify import Classifier
-from ext.core.env_contract import EnvAdapter
 from ext.core.dedup import mark_near_duplicates
+from ext.core.env_contract import EnvAdapter
 from ext.core.facets import load_facets
 from ext.core.prompt_synthesis import DEFAULT_SYSTEM
 from ext.core.router import route
@@ -53,6 +53,7 @@ from ext.engines.llm_model import ModelConfigError, make_llm_chat_fn, make_llm_m
 from ext.engines.mlt import run_mlt, transcript_text
 from ext.engines.sgl import run_sgl
 from ext.envs.benchmark_env import BenchmarkEnv
+from ext.envs.code_tasks import CodegenEnv, TranslateEnv, TranspileEnv
 from ext.envs.mock_echo import MockEchoEnv
 from ext.envs.patch_env import PatchTaskEnv
 from ext.runner.store import DEFAULT_RETRY_TIERS, TrajectoryStore
@@ -153,7 +154,8 @@ def _run_config(args: argparse.Namespace, facet_spec: dict) -> dict:
 
 
 # Environment adapters that a catalog row can name in its ``env`` column.
-ENV_ADAPTERS = {"patch": PatchTaskEnv, "bench": BenchmarkEnv}
+ENV_ADAPTERS = {"patch": PatchTaskEnv, "bench": BenchmarkEnv,
+                "codegen": CodegenEnv, "translate": TranslateEnv, "transpile": TranspileEnv}
 
 
 def _env_specs(df: pd.DataFrame) -> list[str]:

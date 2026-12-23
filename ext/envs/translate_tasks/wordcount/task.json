@@ -1,0 +1,24 @@
+{
+  "benchmark": "translate-toy",
+  "workflow": "translation",
+  "language": "shell",
+  "title": "Translate a word-counter from Python to shell",
+  "description": "ref/source.py reads text on standard input and prints the number of whitespace-separated words. Write solution.sh in this directory that is run with bash, reads the same input on stdin, and prints the identical output. Match its behavior exactly.",
+  "agent_input": [],
+  "readonly_inputs": ["ref"],
+  "artifact": "solution.sh",
+  "verify": {
+    "primitive": "equivalence",
+    "reference": ["{python}", "{readonly}/ref/source.py"],
+    "candidate": ["bash", "{workspace}/solution.sh"],
+    "cases": [
+      {"name": "sentence", "stdin": "the quick brown fox\n"},
+      {"name": "extra-spaces", "stdin": "  a   b  c \n"},
+      {"name": "empty", "stdin": ""},
+      {"name": "multiline", "stdin": "one two\nthree four five\n"}
+    ]
+  },
+  "preflight": {"artifact_from": "ground_truth/solution.sh"},
+  "hidden": ["ground_truth"],
+  "timeout": 60
+}
