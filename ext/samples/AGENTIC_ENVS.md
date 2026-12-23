@@ -31,7 +31,7 @@ _Generated from `registry.parquet` (922 families)._
 | adapter | posture | requires_auth | status | path |
 |---|---|---|---|---|
 | `patch_env` | defend | False | IMPLEMENTED (runs) | ext/envs/patch_env.py |
-| `cwebench` | defend | False | SKELETON (grade -> 'pending: not yet wired') | ext/examples/envs/cwebench.py |
+| `cwebench` | defend | False | implemented | ext/examples/envs/cwebench.py |
 | `repo_audit` | defend | False | SKELETON (grade -> 'pending: not yet wired') | ext/examples/envs/repo_audit.py |
 | `offsec_target` | attack | True | SKELETON (grade -> 'pending: not yet wired') | ext/examples/envs/offsec_target.py |
 
