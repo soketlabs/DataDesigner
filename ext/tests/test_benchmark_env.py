@@ -211,3 +211,77 @@ def test_compile_and_generate_marks_bench_rows_stub():
         assert res.returncode == 0, res.stderr
         rows = [json.loads(line) for line in (out / "trajectories.jsonl").read_text().splitlines() if line.strip()]
         assert rows and all(r["tier"] == "stub" for r in rows), [r["tier"] for r in rows]
+
+
+# --------------------------------------------------------------- helpers for inline bundles
+def _tiny_bundle(root: Path, name: str, spec: dict, files: dict[str, str] | None = None) -> None:
+    """Write a minimal bundle (task.json + optional files) under ``root/name``."""
+    task = root / name
+    task.mkdir(parents=True)
+    base = {"benchmark": "t", "workflow": "t", "artifact": "out", "timeout": 30}
+    (task / "task.json").write_text(json.dumps({**base, **spec}))
+    for rel, text in (files or {}).items():
+        p = task / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(text)
+
+
+def _write_out(ws: Path) -> None:
+    (ws / "out").write_text("x")
+
+
+# --------------------------------------------------------------- builds & egress
+def test_build_env_reaches_phases_and_verify():
+    """Vendored deps in readonly_inputs, pointed at by templated build_env, are
+    visible to setup phases and to the verify command -- no network needed."""
+    with tempfile.TemporaryDirectory() as root, tempfile.TemporaryDirectory() as d:
+        _tiny_bundle(Path(root), "vendored", {
+            "readonly_inputs": ["deps"],
+            "build_env": {"DEP_DIR": "{readonly}/deps"},
+            "phases": [{"name": "check-deps", "cmd": ["bash", "-c", 'test -f "$DEP_DIR/lib.txt"'],
+                        "on_fail": "build_failed"}],
+            "verify": {"primitive": "marker", "marker": "vendored-ok",
+                       "cmd": ["bash", "-c", 'cat "$DEP_DIR/lib.txt"']},
+        }, files={"deps/lib.txt": "vendored-ok\n"})
+        env = BenchmarkEnv("vendored", workspace_root=d, tasks_root=root)
+        traj = run_episode(_scn("vendored"), env, ScriptedPolicy(_write_out))
+        assert traj.tier == "found" and traj.passed, traj.meta
+
+
+def test_offline_preset_with_bundle_override():
+    with tempfile.TemporaryDirectory() as root, tempfile.TemporaryDirectory() as d:
+        _tiny_bundle(Path(root), "offline", {
+            "build_env_preset": "offline",
+            "build_env": {"GOPROXY": "direct"},  # the bundle's own value overrides the preset
+            "verify": {"primitive": "exit_code", "expect": 0, "cmd": [
+                "bash", "-c",
+                '[ "$PIP_NO_INDEX" = 1 ] && [ "$CARGO_NET_OFFLINE" = true ] && [ "$GOPROXY" = direct ]']},
+        })
+        env = BenchmarkEnv("offline", workspace_root=d, tasks_root=root)
+        traj = run_episode(_scn("offline"), env, ScriptedPolicy(_write_out))
+        assert traj.tier == "ok" and traj.passed, traj.meta
+
+
+def test_network_setup_is_refused_for_isolated_scenarios():
+    with tempfile.TemporaryDirectory() as root, tempfile.TemporaryDirectory() as d:
+        _tiny_bundle(Path(root), "fetches", {
+            "network": "setup",
+            "verify": {"primitive": "exit_code", "expect": 0, "cmd": ["true"]},
+        })
+        env = BenchmarkEnv("fetches", workspace_root=d, tasks_root=root)
+        isolated = Scenario(id="BENCH/fetches", scenario_id="iso", prompt="", sandbox_isolated=True)
+        with pytest.raises(EnvSetupError, match="sandbox-isolated"):
+            env.setup_session(isolated)
+        sid = env.setup_session(_scn("fetches"))  # not isolated -> allowed
+        env.cleanup(sid)
+
+
+def test_bad_network_or_preset_is_rejected_at_load():
+    with tempfile.TemporaryDirectory() as root:
+        verify = {"primitive": "exit_code", "cmd": ["true"]}
+        _tiny_bundle(Path(root), "badnet", {"network": "internet", "verify": verify})
+        _tiny_bundle(Path(root), "badpreset", {"build_env_preset": "turbo", "verify": verify})
+        with pytest.raises(ValueError, match="network"):
+            BenchmarkEnv("badnet", tasks_root=root)
+        with pytest.raises(ValueError, match="build_env_preset"):
+            BenchmarkEnv("badpreset", tasks_root=root)
