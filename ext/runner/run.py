@@ -52,6 +52,7 @@ from ext.engines.agt import run_agt
 from ext.engines.llm_model import ModelConfigError, make_llm_chat_fn, make_llm_model_fn
 from ext.engines.mlt import run_mlt, transcript_text
 from ext.engines.sgl import run_sgl
+from ext.envs.benchmark_env import BenchmarkEnv
 from ext.envs.mock_echo import MockEchoEnv
 from ext.envs.patch_env import PatchTaskEnv
 from ext.runner.store import DEFAULT_RETRY_TIERS, TrajectoryStore
@@ -152,7 +153,7 @@ def _run_config(args: argparse.Namespace, facet_spec: dict) -> dict:
 
 
 # Environment adapters that a catalog row can name in its ``env`` column.
-ENV_ADAPTERS = {"patch": PatchTaskEnv}
+ENV_ADAPTERS = {"patch": PatchTaskEnv, "bench": BenchmarkEnv}
 
 
 def _env_specs(df: pd.DataFrame) -> list[str]:
