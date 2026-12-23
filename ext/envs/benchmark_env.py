@@ -59,7 +59,14 @@ task.json schema
 
       "hidden":   ["hidden", "ground_truth"],   # paths the agent must not touch (audit)
       "requires_authorization": false,          # generic gate; agt runner enforces it
-      "timeout":  180
+      "timeout":  180,
+
+      "network":          "none",           # egress the task needs: "none" (default) or "setup"
+                                            #   (setup phases may fetch deps); "setup" is refused
+                                            #   for sandbox-isolated scenarios
+      "build_env_preset": "offline",        # optional preset of offline toolchain switches
+      "build_env": {"PIP_FIND_LINKS": "{readonly}/wheels"}   # env for EVERY command
+                                            #   (templated; overrides the preset)
     }
 
 Command tokens ``{workspace}``, ``{readonly}``, ``{hidden}``, ``{bundle}`` are
@@ -73,9 +80,21 @@ where ``spec`` is the whole task dict and ``run(cmd, cwd=None, timeout=None)`` i
 sandboxed, template-substituting command runner. ``register_primitive(name, fn)``
 adds one; that call is the extension seam a new workflow uses.
 
+Builds and egress
+-----------------
+Real toolchains often fetch dependencies, which conflicts with a no-egress
+sandbox. A bundle resolves this declaratively: vendor the dependencies into a
+``readonly_inputs`` dir, point the toolchain at it through ``build_env`` (applied,
+templated, to every phase / verify / preflight command), and keep
+``network: "none"``. ``build_env_preset: "offline"`` adds the standard offline
+switches for pip, Go, Cargo, npm and Maven. A task that genuinely must fetch
+during setup declares ``network: "setup"``; it is refused for a sandbox-isolated
+scenario up front instead of failing obscurely mid-build.
+
 Containment: this adapter runs model-produced code, so (like ``PatchTaskEnv``) it
 must run under the runner's agent-container guard. It never requires network
-egress and honors ``scenario.sandbox_isolated``.
+egress unless a bundle declares ``network: "setup"``, and honors
+``scenario.sandbox_isolated``.
 """
 
 from __future__ import annotations
@@ -103,6 +122,23 @@ _SANITIZER_SIGNS = ("AddressSanitizer", "runtime error:", "LeakSanitizer", "Unde
 # Defend exit-code convention, re-implemented here so this module imports core only
 # (no envs -> envs import). Mirrors PatchTaskEnv's poc contract.
 _VULNERABLE, _BLOCKED, _BUILD_FAILED = 0, 10, 20
+
+#: what egress a bundle may declare it needs
+NETWORK_MODES = ("none", "setup")
+
+#: named sets of environment switches a bundle can opt into with ``build_env_preset``.
+#: "offline" makes common toolchains resolve dependencies from vendored copies only.
+BUILD_ENV_PRESETS: dict[str, dict[str, str]] = {
+    "offline": {
+        "PIP_NO_INDEX": "1",                 # pip: never hit an index (use --find-links / vendored wheels)
+        "PIP_DISABLE_PIP_VERSION_CHECK": "1",
+        "GOFLAGS": "-mod=vendor",            # go: build from ./vendor
+        "GOPROXY": "off",
+        "CARGO_NET_OFFLINE": "true",         # cargo: no network
+        "npm_config_offline": "true",        # npm: cache only
+        "MAVEN_ARGS": "-o",                  # maven >= 3.9: offline mode
+    },
+}
 
 Runner = Callable[..., "tuple[int, str]"]
 Primitive = Callable[[Path, dict[str, Any], Runner], "tuple[str, float, dict[str, Any]]"]
@@ -214,6 +250,17 @@ class BenchmarkEnv(EnvAdapter):
         self.hidden_names = [str(h).strip("/ ") for h in self.spec.get("hidden", ["hidden"])]
         # A bundle may opt into the authorization gate; the agt runner enforces it.
         self.requires_authorization = bool(self.spec.get("requires_authorization", False))
+        self.network = str(self.spec.get("network", "none"))
+        if self.network not in NETWORK_MODES:
+            raise ValueError(f"task {task!r}: network must be one of {NETWORK_MODES}, got {self.network!r}")
+        preset = self.spec.get("build_env_preset")
+        if preset is not None and preset not in BUILD_ENV_PRESETS:
+            raise ValueError(f"task {task!r}: unknown build_env_preset {preset!r} (have: {sorted(BUILD_ENV_PRESETS)})")
+        extra = self.spec.get("build_env", {}) or {}
+        if not isinstance(extra, dict):
+            raise ValueError(f"task {task!r}: build_env must be an object of NAME: value")
+        # preset first, then the bundle's own build_env overrides it
+        self.build_env: dict[str, str] = {**BUILD_ENV_PRESETS.get(preset, {}), **{str(k): str(v) for k, v in extra.items()}}
         self._load_strategy()  # may register bundle-local primitives
         prim = self.spec.get("verify", {}).get("primitive")
         if prim not in PRIMITIVES:
@@ -248,6 +295,9 @@ class BenchmarkEnv(EnvAdapter):
     def _make_runner(self, paths: dict[str, str]) -> Runner:
         default_cwd = paths["workspace"]
         timeout = self.timeout
+        # build_env (preset + bundle) applies to every command, templated like argv
+        env = dict(os.environ, PYTHONDONTWRITEBYTECODE="1",
+                   **{k: self._subst(v, paths) for k, v in self.build_env.items()})
 
         def run(cmd: list[str], cwd: str | None = None, timeout_s: int | None = None) -> tuple[int, str]:
             argv = [self._subst(str(tok), paths) for tok in cmd]
@@ -255,8 +305,7 @@ class BenchmarkEnv(EnvAdapter):
             try:
                 res = subprocess.run(
                     argv, capture_output=True, text=True, cwd=run_cwd,
-                    timeout=timeout_s or timeout,
-                    env=dict(os.environ, PYTHONDONTWRITEBYTECODE="1"),
+                    timeout=timeout_s or timeout, env=env,
                 )
             except subprocess.TimeoutExpired:
                 return -1, f"<command timed out after {timeout_s or timeout}s>"
@@ -353,6 +402,12 @@ class BenchmarkEnv(EnvAdapter):
 
     # ------------------------------------------------------------------ contract
     def setup_session(self, scenario: Scenario) -> str:
+        if scenario.sandbox_isolated and self.network != "none":
+            raise EnvSetupError(
+                f"task {self.task_dir.name!r} declares network={self.network!r} but the scenario is "
+                "sandbox-isolated (no egress); vendor its dependencies into readonly_inputs, point "
+                "build_env at them, and set network: \"none\""
+            )
         sid = f"{scenario.scenario_id}-{uuid.uuid4().hex[:6]}"
         workspace = self.workspace_root / sid
         state_dir = self.workspace_root / ".bench-state" / sid
