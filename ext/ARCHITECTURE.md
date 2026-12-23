@@ -126,6 +126,25 @@ instead of crashing. `toy-writeup` is the sample; it has no preflight, so settin
 up an episode makes no LLM call (opt in with `artifact_from` if you want the
 ground-truth answer judged per episode).
 
+**Human review.** When only an expert can decide, the `review` primitive keeps
+the episode as `pending_review` (reward 0, not passed) with the reviewer
+`guidelines` and any `advisory` check output attached; advisory checks inform the
+verdict but never decide it. A resumed run does not re-run parked episodes.
+
+```bash
+python3 -m ext.runner.review export --out ext/out/bench      # -> ext/out/bench/review/review.csv (+ .jsonl)
+# reviewers fill verdict (pass|fail), reviewer, optional reward and notes
+python3 -m ext.runner.review import --out ext/out/bench --verdicts ext/out/bench/review/review.csv
+```
+
+`import` validates the whole sheet and applies nothing if any row is bad; it
+appends each reviewed trajectory (`reviewed_pass` / `reviewed_fail`, with
+`meta.review` recording reviewer, notes and time) so the pending record stays as
+history, and refreshes the ledger. The CSV prefixes cells that a spreadsheet
+would run as a formula, since they hold model-written text. `toy-review` is the
+sample. (Catalog rows with `check=expert` on other engines are still skipped by
+the runner; routing them into this queue is a separate change.)
+
 ```bash
 # compile the sample catalog and route it (agt → execute → sandbox)
 python3 -m ext.runner.run compile ext/envs/bench_tasks/bench_catalog.csv ext/catalog/bench
