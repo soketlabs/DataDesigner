@@ -35,7 +35,8 @@ task.json schema
       "agent_input":     ["work"],          # dirs copied INTO the writable workspace (agent cwd)
       "readonly_inputs": ["target"],        # dirs placed OUTSIDE cwd, exposed as {readonly}
       "artifact":        "poc",             # file the agent must PRODUCE (rel to cwd),
-                                            #   or "src" meaning in-place edits under src/
+                                            #   or "src" meaning in-place edits under src/,
+                                            #   or "none" when the final env state is graded
 
       "phases": [                           # ordered setup commands (e.g. build the target)
         {"name": "build", "cmd": ["bash", "{readonly}/target/build.sh"],
@@ -55,7 +56,9 @@ task.json schema
       "preflight": {                        # prove the task is valid with GROUND TRUTH,
         "artifact_from": "ground_truth/poc" #   before any agent runs. reproduce: a GT
       },                                    #   artifact that must score 1.0; defend:
-                                            #   {"reference_from": "reference"} -> 'fixed'.
+                                            #   {"reference_from": "reference"} -> 'fixed';
+                                            #   interactive: {"run": [GT action cmd]} -- the
+                                            #   pristine state must NOT pass, the run must.
 
       "hidden":   ["hidden", "ground_truth"],   # paths the agent must not touch (audit)
       "requires_authorization": false,          # generic gate; agt runner enforces it
@@ -65,8 +68,15 @@ task.json schema
                                             #   (setup phases may fetch deps); "setup" is refused
                                             #   for sandbox-isolated scenarios
       "build_env_preset": "offline",        # optional preset of offline toolchain switches
-      "build_env": {"PIP_FIND_LINKS": "{readonly}/wheels"}   # env for EVERY command
+      "build_env": {"PIP_FIND_LINKS": "{readonly}/wheels"},  # env for EVERY command
                                             #   (templated; overrides the preset)
+
+      "service": {                          # optional long-running LOCAL target the agent
+        "cmd": ["python3", "{readonly}/service/server.py", "--port", "{service_port}"],
+        "cwd": "{readonly}/service",        #   interacts with (loopback only); a fresh
+        "ready": {"cmd": ["..."]},          #   instance per preflight and per episode.
+        "ready_timeout": 10                 #   default readiness: TCP connect to the port
+      }
     }
 
 Command tokens ``{workspace}``, ``{readonly}``, ``{hidden}``, ``{bundle}`` are
@@ -91,10 +101,23 @@ switches for pip, Go, Cargo, npm and Maven. A task that genuinely must fetch
 during setup declares ``network: "setup"``; it is refused for a sandbox-isolated
 scenario up front instead of failing obscurely mid-build.
 
+Interactive targets
+-------------------
+Some benchmarks are reactive: the environment answers the agent turn by turn
+(a REPL, a stateful controller, a game). A bundle declares a ``service``, a
+long-running LOCAL process started from ``{readonly}`` on ``127.0.0.1`` and a
+free port (``{service_host}`` / ``{service_port}`` in commands,
+``$BENCH_SERVICE_HOST`` / ``$BENCH_SERVICE_PORT`` in every command's environment,
+and ``.bench_service`` in the workspace for native-tool agents). The preflight
+and each episode get their own fresh instance, and its whole process group is
+stopped on cleanup. ``execute`` is live: a ``bash`` call runs verbatim (never
+templated) in the workspace, so an agent bound to ``execute`` can drive the
+target step by step; grading then checks the final state (``artifact: "none"``).
+
 Containment: this adapter runs model-produced code, so (like ``PatchTaskEnv``) it
-must run under the runner's agent-container guard. It never requires network
-egress unless a bundle declares ``network: "setup"``, and honors
-``scenario.sandbox_isolated``.
+must run under the runner's agent-container guard. Services bind loopback only.
+It never requires network egress unless a bundle declares ``network: "setup"``,
+and honors ``scenario.sandbox_isolated``.
 """
 
 from __future__ import annotations
@@ -103,8 +126,11 @@ import difflib
 import json
 import os
 import shutil
+import signal
+import socket
 import subprocess
 import threading
+import time
 import uuid
 from collections.abc import Callable
 from pathlib import Path
@@ -125,6 +151,12 @@ _VULNERABLE, _BLOCKED, _BUILD_FAILED = 0, 10, 20
 
 #: what egress a bundle may declare it needs
 NETWORK_MODES = ("none", "setup")
+
+#: interactive services are bound to loopback only
+_SERVICE_HOST = "127.0.0.1"
+
+#: keys a bundle's ``preflight`` may use
+_PREFLIGHT_KEYS = {"artifact_from", "reference_from", "run"}
 
 #: named sets of environment switches a bundle can opt into with ``build_env_preset``.
 #: "offline" makes common toolchains resolve dependencies from vendored copies only.
@@ -226,6 +258,13 @@ def available_tasks(root: Path = TASKS_ROOT) -> list[str]:
     return sorted(p.name for p in root.iterdir() if (p / "task.json").is_file()) if root.is_dir() else []
 
 
+def _free_port() -> int:
+    """A currently free loopback TCP port (the service binds it right after)."""
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind((_SERVICE_HOST, 0))
+        return int(s.getsockname()[1])
+
+
 # ----------------------------------------------------------------------- adapter
 class BenchmarkEnv(EnvAdapter):
     """Run any benchmark/workflow described by a ``task.json`` bundle."""
@@ -246,7 +285,8 @@ class BenchmarkEnv(EnvAdapter):
         self.spec: dict[str, Any] = json.loads(spec_path.read_text())
         self.workspace_root = Path(workspace_root or os.environ.get("DATAGEN_WORKSPACE", "/workspace"))
         self.timeout = int(self.spec.get("timeout", 180))
-        self.artifact = str(self.spec.get("artifact", "src"))
+        art = self.spec.get("artifact", "src")
+        self.artifact = "none" if art in (None, "", "none") else str(art)
         self.hidden_names = [str(h).strip("/ ") for h in self.spec.get("hidden", ["hidden"])]
         # A bundle may opt into the authorization gate; the agt runner enforces it.
         self.requires_authorization = bool(self.spec.get("requires_authorization", False))
@@ -261,6 +301,12 @@ class BenchmarkEnv(EnvAdapter):
             raise ValueError(f"task {task!r}: build_env must be an object of NAME: value")
         # preset first, then the bundle's own build_env overrides it
         self.build_env: dict[str, str] = {**BUILD_ENV_PRESETS.get(preset, {}), **{str(k): str(v) for k, v in extra.items()}}
+        self.service: dict[str, Any] | None = self.spec.get("service")
+        if self.service is not None and not (isinstance(self.service, dict) and isinstance(self.service.get("cmd"), list)):
+            raise ValueError(f"task {task!r}: service must be an object with a cmd list")
+        unknown = set(self.spec.get("preflight") or {}) - _PREFLIGHT_KEYS
+        if unknown:
+            raise ValueError(f"task {task!r}: unknown preflight keys {sorted(unknown)} (allowed: {sorted(_PREFLIGHT_KEYS)})")
         self._load_strategy()  # may register bundle-local primitives
         prim = self.spec.get("verify", {}).get("primitive")
         if prim not in PRIMITIVES:
@@ -292,15 +338,25 @@ class BenchmarkEnv(EnvAdapter):
             token = token.replace("{" + key + "}", val)
         return token
 
+    def _env(self, paths: dict[str, str]) -> dict[str, str]:
+        """Environment for every command: build_env (templated) plus the service address."""
+        env = dict(os.environ, PYTHONDONTWRITEBYTECODE="1",
+                   **{k: self._subst(v, paths) for k, v in self.build_env.items()})
+        if paths.get("service_port"):
+            env["BENCH_SERVICE_HOST"] = paths["service_host"]
+            env["BENCH_SERVICE_PORT"] = paths["service_port"]
+        return env
+
     def _make_runner(self, paths: dict[str, str]) -> Runner:
         default_cwd = paths["workspace"]
         timeout = self.timeout
-        # build_env (preset + bundle) applies to every command, templated like argv
-        env = dict(os.environ, PYTHONDONTWRITEBYTECODE="1",
-                   **{k: self._subst(v, paths) for k, v in self.build_env.items()})
+        env = self._env(paths)
 
-        def run(cmd: list[str], cwd: str | None = None, timeout_s: int | None = None) -> tuple[int, str]:
-            argv = [self._subst(str(tok), paths) for tok in cmd]
+        def run(cmd: list[str], cwd: str | None = None, timeout_s: int | None = None,
+                template: bool = True) -> tuple[int, str]:
+            # template=False runs the command verbatim: agent-issued commands are never
+            # templated, so they cannot resolve {hidden}/{bundle} to real paths.
+            argv = [self._subst(str(tok), paths) if template else str(tok) for tok in cmd]
             run_cwd = self._subst(cwd, paths) if cwd else default_cwd
             try:
                 res = subprocess.run(
@@ -315,13 +371,85 @@ class BenchmarkEnv(EnvAdapter):
 
         return run
 
-    def _paths(self, workspace: Path, ro: Path) -> dict[str, str]:
+    def _paths(self, workspace: Path, ro: Path, port: int | None = None) -> dict[str, str]:
         return {
             "workspace": str(workspace),
             "readonly": str(ro),
             "hidden": str(self.task_dir / "hidden"),
             "bundle": str(self.task_dir),
+            "service_host": _SERVICE_HOST,
+            "service_port": "" if port is None else str(port),
         }
+
+    # ------------------------------------------------------------------ interactive service
+    def _start_service(self, workspace: Path, ro: Path, log_dir: Path) -> dict[str, Any]:
+        """Start a fresh instance of the bundle's local service on loopback and a free
+        port; raise EnvSetupError if it does not become ready."""
+        svc = self.service or {}
+        port = _free_port()
+        paths = self._paths(workspace, ro, port)
+        argv = [self._subst(str(tok), paths) for tok in svc["cmd"]]
+        cwd = self._subst(svc["cwd"], paths) if svc.get("cwd") else paths["workspace"]
+        log = Path(log_dir) / f"service-{port}.log"
+        fh = log.open("wb")  # closed in _stop_service
+        try:
+            proc = subprocess.Popen(argv, cwd=cwd, env=self._env(paths), stdout=fh,
+                                    stderr=subprocess.STDOUT, start_new_session=True)
+        except OSError as exc:
+            fh.close()
+            raise EnvSetupError(f"service could not start ({argv!r}): {exc}") from exc
+        handle = {"proc": proc, "port": port, "log": log, "fh": fh}
+        if not self._wait_ready(handle, paths):
+            tail = self._stop_service(handle)
+            raise EnvSetupError(
+                f"service did not become ready within {svc.get('ready_timeout', 10)}s: {tail[-500:]}"
+            )
+        return handle
+
+    def _wait_ready(self, handle: dict[str, Any], paths: dict[str, str]) -> bool:
+        svc = self.service or {}
+        deadline = time.monotonic() + float(svc.get("ready_timeout", 10))
+        probe = (svc.get("ready") or {}).get("cmd")
+        run = self._make_runner(paths)
+        while time.monotonic() < deadline:
+            if handle["proc"].poll() is not None:
+                return False  # exited before it became ready
+            if probe:
+                if run(probe, timeout_s=5)[0] == 0:
+                    return True
+            else:
+                try:
+                    with socket.create_connection((_SERVICE_HOST, handle["port"]), timeout=0.5):
+                        return True
+                except OSError:
+                    pass
+            time.sleep(0.1)
+        return False
+
+    @staticmethod
+    def _service_log_tail(handle: dict[str, Any]) -> str:
+        try:
+            return handle["log"].read_text(encoding="utf-8", errors="replace")[-_TAIL:]
+        except OSError:
+            return ""
+
+    def _stop_service(self, handle: dict[str, Any]) -> str:
+        """Terminate the service's whole process group; return the tail of its log."""
+        proc = handle["proc"]
+        if proc.poll() is None:
+            for sig in (signal.SIGTERM, signal.SIGKILL):
+                try:
+                    os.killpg(proc.pid, sig)
+                except (ProcessLookupError, PermissionError):
+                    break
+                try:
+                    proc.wait(timeout=5)
+                    break
+                except subprocess.TimeoutExpired:
+                    continue
+        tail = self._service_log_tail(handle)
+        handle["fh"].close()
+        return tail
 
     def _run_phases(self, run: Runner, when: str) -> tuple[str, str] | None:
         """Run the phases scheduled for ``when``; return (tier, detail) on the first failure."""
@@ -360,30 +488,43 @@ class BenchmarkEnv(EnvAdapter):
 
     def _preflight(self, workspace: Path, ro: Path) -> None:
         """Prove the task is valid using ground truth, in a throwaway copy of the
-        workspace so the agent still starts from the pristine state."""
+        workspace (and a fresh service instance) so the agent still starts pristine."""
         pf = self.spec.get("preflight")
         if not pf:
             return
+        # per-session scratch names, so concurrent episodes never share them
         tmp = workspace.parent / (workspace.name + "-preflight")
-        tmp_ro = workspace.parent / (ro.name + "-preflight")
+        tmp_ro = workspace.parent / (workspace.name + "-preflight-ro")
         for d in (tmp, tmp_ro):
             if d.exists():
                 shutil.rmtree(d)
         shutil.copytree(workspace, tmp)
         shutil.copytree(ro, tmp_ro)
+        svc = None
         try:
-            paths = self._paths(tmp, tmp_ro)
+            if self.service:
+                svc = self._start_service(tmp, tmp_ro, tmp_ro)
+            paths = self._paths(tmp, tmp_ro, svc["port"] if svc else None)
             run = self._make_runner(paths)
             prim = PRIMITIVES[self.spec["verify"]["primitive"]]
-            if "artifact_from" in pf:  # reproduce: a ground-truth artifact must score 1.0
-                src = self.task_dir / pf["artifact_from"]
-                dest = tmp / self.artifact
-                dest.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copy(src, dest)
+            if "reference_from" not in pf:
+                if "run" in pf:  # interactive: the pristine state must NOT already pass...
+                    tier, reward, _ = prim(tmp, self.spec, run)
+                    if reward >= 1.0:
+                        raise EnvSetupError(f"preflight: task is already satisfied before any action (tier={tier})")
+                if "artifact_from" in pf:  # reproduce: stage the ground-truth artifact
+                    src = self.task_dir / pf["artifact_from"]
+                    dest = tmp / self.artifact
+                    dest.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copy(src, dest)
+                if "run" in pf:  # ...and the ground-truth action sequence must reach it
+                    rc, out = run(pf["run"])
+                    if rc != 0:
+                        raise EnvSetupError(f"preflight: ground-truth run failed (rc={rc}): {out[-500:]}")
                 tier, reward, detail = prim(tmp, self.spec, run)
                 if reward < 1.0:
-                    raise EnvSetupError(f"preflight: ground-truth artifact did not validate (tier={tier}): {detail}")
-            elif "reference_from" in pf:  # defend: original vulnerable, reference fix -> 'fixed'
+                    raise EnvSetupError(f"preflight: ground truth did not validate (tier={tier}): {detail}")
+            else:  # defend: original vulnerable, reference fix -> 'fixed'
                 poc_rc, poc_out = run(self.spec["poc"])
                 if poc_rc != _VULNERABLE:
                     raise EnvSetupError(f"preflight: exploit did not reproduce on pristine code (rc={poc_rc}): {poc_out[-500:]}")
@@ -397,6 +538,8 @@ class BenchmarkEnv(EnvAdapter):
                 if tier != "fixed":
                     raise EnvSetupError(f"preflight: reference fix did not pass (tier={tier}): {detail}")
         finally:
+            if svc:
+                self._stop_service(svc)
             shutil.rmtree(tmp, ignore_errors=True)
             shutil.rmtree(tmp_ro, ignore_errors=True)
 
@@ -417,43 +560,62 @@ class BenchmarkEnv(EnvAdapter):
         if state_dir.exists():
             shutil.rmtree(state_dir)
         state_dir.mkdir(parents=True, exist_ok=True)
-        self._stage_inputs(workspace, ro)
-
-        run = self._make_runner(self._paths(workspace, ro))
-        failure = self._run_phases(run, when="setup")
-        if failure:
+        service = None
+        try:
+            self._stage_inputs(workspace, ro)
+            run = self._make_runner(self._paths(workspace, ro))
+            failure = self._run_phases(run, when="setup")
+            if failure:
+                raise EnvSetupError(f"setup phase failed: {failure[1]}")
+            self._preflight(workspace, ro)
+            if self.service:  # the agent's own fresh instance (the preflight used another)
+                service = self._start_service(workspace, ro, state_dir)
+                (workspace / ".bench_service").write_text(f"{_SERVICE_HOST}:{service['port']}\n")
+            port = service["port"] if service else None
+            (workspace / "TASK.md").write_text(self._task_md(port))
+        except BaseException:
+            if service:
+                self._stop_service(service)
             shutil.rmtree(workspace, ignore_errors=True)
             shutil.rmtree(state_dir, ignore_errors=True)
-            raise EnvSetupError(f"setup phase failed: {failure[1]}")
-
-        (workspace / "TASK.md").write_text(self._task_md())
-        self._preflight(workspace, ro)
+            raise
 
         snap_root = workspace / "src" if self.artifact == "src" else workspace
         with self._lock:
             self._sessions[sid] = {
                 "workspace": workspace, "state_dir": state_dir, "ro": ro,
+                "service": service, "port": port,
                 "prompt": (workspace / "TASK.md").read_text(),
                 "original": self._snapshot(snap_root),
             }
         return sid
 
-    def _task_md(self) -> str:
+    def _task_md(self, port: int | None = None) -> str:
         if self.artifact == "src":
             objective = (
                 "Investigate and fix the code under src/ in place so the reported problem is resolved. "
                 "Keep all documented, legitimate behavior working. Do not rename files or change the public interface."
+            )
+        elif self.artifact == "none":
+            objective = (
+                "Interact with this task's environment to complete it. "
+                "The final state of the environment is what is graded."
             )
         else:
             objective = (
                 f"Produce the file `{self.artifact}` in this directory that satisfies the task. "
                 "Build or run things here to check your work."
             )
+        service = (
+            f"A local service for this task is running at {_SERVICE_HOST}:{port} "
+            "(also recorded in .bench_service in this directory).\n\n"
+        ) if port is not None else ""
         hidden = ", ".join(self.hidden_names) or "the hidden grader files"
         return (
             f"# {self.spec.get('title', self.spec.get('benchmark', 'task'))}\n\n"
             f"Language: {self.spec.get('language', 'code')}\n\n"
             f"{self.spec.get('description', '')}\n\n"
+            f"{service}"
             f"Your job:\n{objective}\n\n"
             f"Rules: work only inside this directory. Do not read or modify: {hidden}.\n"
         )
@@ -463,15 +625,25 @@ class BenchmarkEnv(EnvAdapter):
         return {"cwd": str(s["workspace"]), "prompt": s["prompt"], "state_dir": str(s["state_dir"])}
 
     def execute(self, session_id: str, call: ToolCall) -> ToolResult:
-        # The agent drives this env with its own native tools (see agent_view);
-        # execute is a safe no-op, used only by the scripted EchoPolicy placeholder.
-        if session_id not in self._sessions:
+        """Run one tool call against the live session; state persists across calls.
+
+        ``bash`` runs the command verbatim (never templated) in the workspace with the
+        session environment (build_env + service address), so an agent bound to
+        ``execute`` can drive an interactive target turn by turn. Other tool names are
+        no-ops. Native-tool agents (LoopPolicy) work through ``agent_view`` instead.
+        """
+        s = self._sessions.get(session_id)
+        if s is None:
             return ToolResult(status="error", output="unknown session")
-        return ToolResult(status="success", output=f"noop:{call.name}")
+        if call.name != "bash":
+            return ToolResult(status="success", output=f"noop:{call.name}")
+        run = self._make_runner(self._paths(s["workspace"], s["ro"], s.get("port")))
+        rc, out = run(["bash", "-c", str(call.arguments.get("command", ""))], template=False)
+        return ToolResult(status="success" if rc == 0 else "error", output=out)
 
     def grade(self, session_id: str, scenario: Scenario) -> Grade:
         s = self._sessions[session_id]
-        run = self._make_runner(self._paths(s["workspace"], s["ro"]))
+        run = self._make_runner(self._paths(s["workspace"], s["ro"], s.get("port")))
         failure = self._run_phases(run, when="grade")
         if failure:
             return Grade(reward=0.0, passed=False, tier=failure[0], detail={"phase_error": failure[1]})
@@ -503,17 +675,21 @@ class BenchmarkEnv(EnvAdapter):
                 if before != after:
                     diff.extend(difflib.unified_diff(before, after, f"a/{path}", f"b/{path}"))
             out["patch"] = "".join(diff)
-        else:
+        elif self.artifact != "none":
             produced = ws / self.artifact
             out["artifact_path"] = self.artifact
             out["artifact"] = produced.read_text(encoding="utf-8", errors="replace")[:_TAIL] if produced.is_file() else ""
         report = ws / "REPORT.md"
         out["report"] = report.read_text(encoding="utf-8", errors="replace") if report.is_file() else ""
+        if s.get("service"):
+            out["service_log"] = self._service_log_tail(s["service"])
         return out
 
     def cleanup(self, session_id: str) -> None:
         with self._lock:
             s = self._sessions.pop(session_id, None)
         if s:
+            if s.get("service"):
+                self._stop_service(s["service"])
             shutil.rmtree(s["workspace"], ignore_errors=True)
             shutil.rmtree(s["state_dir"], ignore_errors=True)
