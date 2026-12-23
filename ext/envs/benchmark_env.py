@@ -109,6 +109,19 @@ delimited data, and returns the normalized rubric score::
                        "--rubric", "{bundle}/rubric.json", "--task-json",
                        "{bundle}/task.json", "--answer", "{workspace}/answer.md"]}
 
+Human review
+------------
+When only an expert can decide, the ``review`` primitive records the episode as
+``pending_review`` (reward 0, not passed) with the reviewer ``guidelines`` and the
+output of any ``advisory`` checks attached. ``python -m ext.runner.review export``
+writes the pending episodes to a review sheet, and ``... review import`` applies
+the filled-in verdicts (pass/fail, reward, reviewer, notes) back onto the stored
+trajectories as ``reviewed_pass`` / ``reviewed_fail`` and refreshes the ledger::
+
+    "verify": {"primitive": "review",
+               "guidelines": "Pass if it names the bypass, its impact and a fix.",
+               "advisory": [{"name": "words", "cmd": ["wc", "-w", "{workspace}/report.md"]}]}
+
 Builds and egress
 -----------------
 Real toolchains often fetch dependencies, which conflicts with a no-egress
@@ -293,11 +306,25 @@ def _prim_judge(workspace: Path, spec: dict[str, Any], run: Runner) -> tuple[str
     return str(verdict.get("tier") or "judged"), max(0.0, min(1.0, reward)), detail
 
 
+def _prim_review(workspace: Path, spec: dict[str, Any], run: Runner) -> tuple[str, float, dict[str, Any]]:
+    """human-in-the-loop: no automatic verdict. The episode is kept as
+    ``pending_review`` (reward 0, not passed) until a reviewer's verdict is imported
+    with ``python -m ext.runner.review``. Optional ``verify.advisory`` checks run now
+    and are attached for the reviewer: they inform the verdict, never decide it."""
+    v = spec["verify"]
+    advisory = []
+    for item in v.get("advisory", []):
+        rc, out = run(item["cmd"], cwd=item.get("cwd"))
+        advisory.append({"name": str(item.get("name", "")), "rc": rc, "output": out})
+    return "pending_review", 0.0, {"advisory": advisory, "guidelines": str(v.get("guidelines", ""))}
+
+
 register_primitive("crash", _prim_crash)
 register_primitive("block_and_tests", _prim_block_and_tests)
 register_primitive("exit_code", _prim_exit_code)
 register_primitive("marker", _prim_marker)
 register_primitive("judge", _prim_judge)
+register_primitive("review", _prim_review)
 
 
 def available_tasks(root: Path = TASKS_ROOT) -> list[str]:

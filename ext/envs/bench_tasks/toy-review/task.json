@@ -1,0 +1,21 @@
+{
+  "benchmark": "toybench",
+  "workflow": "expert-review",
+  "language": "english",
+  "title": "Threat-model the request limiter",
+  "description": "src/limiter.py implements allow(n), which must accept only the documented range 0..100. Write threat_model.md: the ways a caller could abuse this function, the impact of each, and a mitigation for each. Keep it under 300 words.",
+  "agent_input": ["src"],
+  "readonly_inputs": [],
+  "artifact": "threat_model.md",
+  "phases": [],
+  "verify": {
+    "primitive": "review",
+    "guidelines": "Pass if the threat model identifies the negative-count bypass, explains its impact, and proposes rejecting values outside 0..100 (or an equivalent fix). Fail if that bypass is missing or the mitigation is wrong. Reward 1.0 for complete, 0.5 for a partial pass.",
+    "advisory": [
+      {"name": "words", "cmd": ["wc", "-w", "{workspace}/threat_model.md"]},
+      {"name": "mentions_negative", "cmd": ["grep", "-ci", "negative", "{workspace}/threat_model.md"]}
+    ]
+  },
+  "hidden": [],
+  "timeout": 120
+}
