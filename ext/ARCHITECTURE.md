@@ -93,7 +93,15 @@ the task loads) — with no change to `run.py`, `route()`, the sampler, or
 Sample bundles live under `envs/bench_tasks/` (`toy-reproduce`, `toy-defend`,
 `cyberwarbench`) with `bench_catalog.csv`. Like `PatchTaskEnv`, the adapter runs
 model-produced code, so it runs only under the runner's agent-container guard and
-never requires network egress (honoring `scenario.sandbox_isolated`).
+honors `scenario.sandbox_isolated`.
+
+**Real toolchains without egress.** Vendor dependencies into a `readonly_inputs`
+dir and point the toolchain at them with `build_env` (templated, applied to every
+phase / verify / preflight command); `build_env_preset: "offline"` adds the
+standard offline switches (pip, Go, Cargo, npm, Maven). A bundle declares the
+egress it needs with `network` (`"none"` by default, or `"setup"` for a
+setup-time fetch); a `"setup"` task is refused up front for a sandbox-isolated
+scenario rather than failing mid-build.
 
 ```bash
 # compile the sample catalog and route it (agt → execute → sandbox)
