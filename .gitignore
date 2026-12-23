@@ -127,6 +127,7 @@ ext/catalog/*.parquet
 ext/catalog/*.jsonl
 # Local session transcripts
 datadesigner.txt
+datadesigner2.txt
 # Local code-analysis tool output
 .ua/
 # sample_llm generated outputs (re-create with sample_llm/generate_sample.py)
