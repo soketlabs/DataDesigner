@@ -1,0 +1,14 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 Soket Labs. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Sealed namespace for attack/red-team agentic episodes. Pod Security "restricted"
+# de-privileges every pod here (non-root, no added caps, seccomp, no host namespaces).
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: dd-attack-lab
+  labels:
+    kubernetes.io/metadata.name: dd-attack-lab
+    purpose: attack-lab
+    pod-security.kubernetes.io/enforce: restricted
+    pod-security.kubernetes.io/warn: restricted
