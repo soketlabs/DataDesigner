@@ -60,9 +60,10 @@ def make_llm_chat_fn(
     top_p: float = 0.95,
     # Reasoning models count reasoning_tokens against max_tokens, so the
     # budget must leave room for the answer after the reasoning pass. Reasoning varies
-    # widely across variants (observed 3.5k-8k+ tokens on well-posed prompts); 8192
-    # truncated answers, so 16384 is the default. Unused budget costs nothing.
-    max_tokens: int = 16384,
+    # widely across variants (observed 3.5k-8k+ tokens on well-posed prompts, and qwen3.5
+    # has spent ~16k on a single brief). 16384 truncated reasoning-model answers (the
+    # mlt sim_error and the 0/3 synth bug), so 32768 is the default. Unused budget costs nothing.
+    max_tokens: int = 32768,
     timeout: int = 600,
     system: str | None = None,
     retries: int = 2,
