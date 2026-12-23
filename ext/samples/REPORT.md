@@ -126,10 +126,13 @@ things you picked:
   a running target. I deliberately did **not** author the vulnerable target or attack agent, or
   launch any attack agent — those are yours to supply and run, authorized and supervised.
 
-**The one blocker for *real* agentic traces (defend and attack):** the `loop` LLM agent needs to be
-published as an **OCI image** on k8s. Today only the `echo` stub runs here, so agentic samples
-exercise the env + grader but not a real fix/attack policy. Also open: `repo_audit` needs a build
-harness; the main registry needs an `env` column to bind its 78 agt families to adapters.
+**Loop agent — now unblocked** ([ext/runner/k8s/loop-agent/](../runner/k8s/loop-agent/)): there's an
+OCI image definition (Dockerfile) + a kaniko build job, but this cluster's registry is a
+pull-through cache (no custom push), so the runnable path mounts the `loop` binary into a
+cache-pullable `ubuntu:22.04` — validated: `loop 0.5.0` executes in-pod. `loop_agent_runner_job.yaml`
+runs a real defensive `--agent loop` episode via qwen; offensive stays in `dd-attack-lab` under
+containment + authorization. Still open: `repo_audit`'s build harness, and an `env` column on the
+main registry to bind its 78 agt families to adapters.
 
 ## Commits (local, not pushed)
 Run `git log --oneline origin/datagen_spine..HEAD` to see them — one per stage: generator fix,
