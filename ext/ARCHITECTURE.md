@@ -114,6 +114,17 @@ With `artifact: "none"` the final environment state is what gets graded, and a
 state must not (the task is rejected if it is already solved).
 `toy-interactive` is the sample.
 
+**Code tasks (codegen, translation, transpilation).** These share `BenchmarkEnv`'s
+lifecycle and the `agt`/`execute` path, so they are thin named adapters in
+`envs/code_tasks.py` (`env=codegen:<task>`, `translate:<task>`, `transpile:<task>`),
+each with its own corpus dir — first-class, separately-tracked task types with no
+new engine. Codegen uses `tests_pass` (run the suite against the generated file;
+`verify.tests` gives per-test partial credit). Translation uses `equivalence`
+(differential: run a `reference` oracle and the `candidate` artifact over `cases`
+and compare stdout, with partial credit). Transpilation is the same `equivalence`
+plus a `when:"grade"` build phase that compiles the target first. Samples:
+`codegen_tasks/sum-list`, `translate_tasks/wordcount`, `transpile_tasks/add-cli`.
+
 **Network defense (multi-service, defensive).** A bundle can declare `services`
 (a list; `service` is sugar for one), each a local process on its own loopback
 port, addressed by `{port:<name>}` in commands and `$BENCH_SERVICE_<NAME>_PORT`

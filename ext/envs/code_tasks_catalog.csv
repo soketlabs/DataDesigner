@@ -1,0 +1,4 @@
+id,prompt,engine,check,env,benchmark,workflow,language
+CODE/codegen/sum-list,Write a function that sums a list of integers and passes the test suite,agt,execute,codegen:sum-list,codegen-toy,codegen,python
+CODE/translate/wordcount,Translate a Python word-counter to shell preserving behavior,agt,execute,translate:wordcount,translate-toy,translation,shell
+CODE/transpile/add-cli,Transpile a Python adder to C that builds and behaves identically,agt,execute,transpile:add-cli,transpile-toy,transpilation,c

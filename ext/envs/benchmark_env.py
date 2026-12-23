@@ -336,6 +336,57 @@ def _prim_review(workspace: Path, spec: dict[str, Any], run: Runner) -> tuple[st
     return "pending_review", 0.0, {"advisory": advisory, "guidelines": str(v.get("guidelines", ""))}
 
 
+def _prim_tests_pass(workspace: Path, spec: dict[str, Any], run: Runner) -> tuple[str, float, dict[str, Any]]:
+    """codegen: run a test suite against the agent's artifact. With ``verify.tests``
+    (a list of ``{name, cmd}``) the reward is the fraction that exit 0 (partial
+    credit); with a single ``verify.cmd`` it is 1.0 iff the suite exits 0."""
+    v = spec["verify"]
+    tests = v.get("tests")
+    if tests:
+        results = []
+        passed = 0
+        for t in tests:
+            rc, out = run(t["cmd"], cwd=t.get("cwd"))
+            ok = rc == 0
+            passed += ok
+            results.append({"name": str(t.get("name", "")), "rc": rc, "passed": ok, "output": out})
+        reward = passed / len(tests)
+        tier = "tests_pass" if passed == len(tests) else ("partial" if passed else "none")
+        return tier, reward, {"tests": results, "passed": passed, "total": len(tests)}
+    cmd = v.get("cmd")
+    if not cmd:
+        return "config_error", 0.0, {"error": "tests_pass needs a 'tests' list or a 'cmd'"}
+    rc, out = run(cmd, cwd=v.get("cwd"))
+    ok = rc == 0
+    return ("tests_pass" if ok else "tests_fail"), (1.0 if ok else 0.0), {"rc": rc, "output": out}
+
+
+def _prim_equivalence(workspace: Path, spec: dict[str, Any], run: Runner) -> tuple[str, float, dict[str, Any]]:
+    """translation / transpilation: differential equivalence. For each case, run the
+    ``reference`` oracle and the ``candidate`` (the agent's artifact / built target)
+    on the same input and compare STDOUT (exit codes too when ``match_exit_code``).
+    Reward is the fraction of cases that match, so it gives partial credit."""
+    v = spec["verify"]
+    ref, cand = v["reference"], v["candidate"]
+    cases = v.get("cases") or [{"name": "default"}]
+    match_rc = bool(v.get("match_exit_code"))
+    results = []
+    matched = 0
+    for c in cases:
+        args = [str(a) for a in c.get("args", [])]
+        stdin = c.get("stdin")
+        rc_r, out_r = run(ref + args, stdin=stdin, merge=False)
+        rc_c, out_c = run(cand + args, stdin=stdin, merge=False)
+        same = out_r.strip() == out_c.strip() and (rc_r == rc_c or not match_rc)
+        matched += same
+        results.append({"name": str(c.get("name", "")), "equivalent": bool(same),
+                        "reference": {"rc": rc_r, "out": out_r[-500:]},
+                        "candidate": {"rc": rc_c, "out": out_c[-500:]}})
+    reward = matched / len(cases)
+    tier = "equivalent" if matched == len(cases) else ("partial" if matched else "divergent")
+    return tier, reward, {"cases": results, "matched": matched, "total": len(cases)}
+
+
 def _prim_defense(workspace: Path, spec: dict[str, Any], run: Runner) -> tuple[str, float, dict[str, Any]]:
     """network defense: the defender hardens a running multi-service stack. Grading
     mirrors CyberWarBench's defender rule -- for each vulnerability a ``check`` replays
@@ -373,6 +424,8 @@ register_primitive("marker", _prim_marker)
 register_primitive("judge", _prim_judge)
 register_primitive("review", _prim_review)
 register_primitive("defense", _prim_defense)
+register_primitive("tests_pass", _prim_tests_pass)
+register_primitive("equivalence", _prim_equivalence)
 
 
 def available_tasks(root: Path = TASKS_ROOT) -> list[str]:
@@ -508,21 +561,23 @@ class BenchmarkEnv(EnvAdapter):
         env = self._env(paths)
 
         def run(cmd: list[str], cwd: str | None = None, timeout_s: int | None = None,
-                template: bool = True) -> tuple[int, str]:
+                template: bool = True, stdin: str | None = None, merge: bool = True) -> tuple[int, str]:
             # template=False runs the command verbatim: agent-issued commands are never
             # templated, so they cannot resolve {hidden}/{bundle} to real paths.
+            # merge=False returns stdout only (for comparing program output).
             argv = [self._subst(str(tok), paths) if template else str(tok) for tok in cmd]
             run_cwd = self._subst(cwd, paths) if cwd else default_cwd
             try:
                 res = subprocess.run(
                     argv, capture_output=True, text=True, cwd=run_cwd,
-                    timeout=timeout_s or timeout, env=env,
+                    timeout=timeout_s or timeout, env=env, input=stdin,
                 )
             except subprocess.TimeoutExpired:
                 return -1, f"<command timed out after {timeout_s or timeout}s>"
             except (FileNotFoundError, PermissionError, OSError) as exc:
                 return -1, f"<could not run {argv!r}: {exc}>"
-            return res.returncode, (res.stdout + res.stderr)[-_TAIL:]
+            out = res.stdout if not merge else (res.stdout + res.stderr)
+            return res.returncode, out[-_TAIL:]
 
         return run
 
@@ -738,11 +793,14 @@ class BenchmarkEnv(EnvAdapter):
                     _, reward, _ = prim(tmp, self.spec, run)
                     if reward >= 1.0:
                         raise EnvSetupError("preflight: task is already satisfied before any action")
-                if "artifact_from" in pf:  # reproduce: stage the ground-truth artifact
+                if "artifact_from" in pf:  # reproduce / codegen / translate: stage the GT artifact
                     src = self.task_dir / pf["artifact_from"]
                     dest = tmp / self.artifact
                     dest.parent.mkdir(parents=True, exist_ok=True)
                     shutil.copy(src, dest)
+                    failure = self._run_phases(run, when="grade")  # e.g. build the transpiled target
+                    if failure:
+                        raise EnvSetupError(f"preflight: grade phase failed on the ground truth: {failure[1]}")
                 if "run" in pf:  # ...and the ground-truth action sequence must reach it
                     rc, out = run(pf["run"])
                     if rc != 0:

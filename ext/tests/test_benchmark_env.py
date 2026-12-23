@@ -28,11 +28,14 @@ from ext.envs.benchmark_env import (
     _prim_block_and_tests,
     _prim_crash,
     _prim_defense,
+    _prim_equivalence,
     _prim_exit_code,
     _prim_judge,
     _prim_marker,
+    _prim_tests_pass,
     register_primitive,
 )
+from ext.envs.code_tasks import CodegenEnv, TranslateEnv, TranspileEnv
 from ext.runner import bench_judge
 from ext.runner import review as review_cli
 from ext.runner.store import DEFAULT_RETRY_TIERS, TrajectoryStore
@@ -73,7 +76,7 @@ def _stub(returns):
     """A command runner that replays queued (rc, output) results in call order."""
     calls = list(returns)
 
-    def run(cmd, cwd=None, timeout_s=None):
+    def run(cmd, cwd=None, timeout_s=None, template=True, stdin=None, merge=True):
         return calls.pop(0)
 
     return run
@@ -727,3 +730,86 @@ def test_bad_services_list_rejected_at_load():
             BenchmarkEnv("badname", tasks_root=root)
         with pytest.raises(ValueError, match="services must be a list"):
             BenchmarkEnv("notlist", tasks_root=root)
+
+
+# --------------------------------------------------------------- codegen / translation / transpilation
+def test_tests_pass_primitive_scoring():
+    spec = {"verify": {"primitive": "tests_pass",
+                       "tests": [{"name": "a", "cmd": ["a"]}, {"name": "b", "cmd": ["b"]}]}}
+    assert _prim_tests_pass(Path("."), spec, _stub([(0, ""), (0, "")]))[:2] == ("tests_pass", 1.0)
+    assert _prim_tests_pass(Path("."), spec, _stub([(0, ""), (1, "")]))[:2] == ("partial", 0.5)
+    assert _prim_tests_pass(Path("."), spec, _stub([(1, ""), (1, "")]))[:2] == ("none", 0.0)
+    # single-suite form
+    one = {"verify": {"primitive": "tests_pass", "cmd": ["suite"]}}
+    assert _prim_tests_pass(Path("."), one, _stub([(0, "")]))[:2] == ("tests_pass", 1.0)
+    assert _prim_tests_pass(Path("."), one, _stub([(2, "")]))[0] == "tests_fail"
+    assert _prim_tests_pass(Path("."), {"verify": {"primitive": "tests_pass"}}, _stub([]))[0] == "config_error"
+
+
+def test_equivalence_primitive_scoring():
+    spec = {"verify": {"primitive": "equivalence", "reference": ["r"], "candidate": ["c"],
+                       "cases": [{"name": "a"}, {"name": "b"}]}}  # per case: run ref then candidate
+    assert _prim_equivalence(Path("."), spec, _stub([(0, "x"), (0, "x"), (0, "y"), (0, "y")]))[:2] == ("equivalent", 1.0)
+    assert _prim_equivalence(Path("."), spec, _stub([(0, "x"), (0, "x"), (0, "y"), (0, "z")]))[:2] == ("partial", 0.5)
+    assert _prim_equivalence(Path("."), spec, _stub([(0, "x"), (0, "q"), (0, "y"), (0, "z")]))[:2] == ("divergent", 0.0)
+    # match_exit_code makes a differing exit code count as divergent even if stdout matches
+    rc_spec = {"verify": {**spec["verify"], "match_exit_code": True, "cases": [{"name": "a"}]}}
+    assert _prim_equivalence(Path("."), rc_spec, _stub([(0, "x"), (1, "x")]))[0] == "divergent"
+
+
+def test_adapters_are_registered_and_route_through_agt():
+    from ext.core.router import route
+    from ext.runner.run import ENV_ADAPTERS
+    assert ENV_ADAPTERS["codegen"] is CodegenEnv and ENV_ADAPTERS["translate"] is TranslateEnv
+    assert ENV_ADAPTERS["transpile"] is TranspileEnv
+    assert route("agt", "execute").engine == "agt"
+
+
+def test_codegen_episode_tests_pass_and_partial():
+    good = "def solve(nums):\n    return sum(nums)\n"
+    drops_negatives = "def solve(nums):\n    return sum(n for n in nums if n >= 0)\n"
+    for code, tier, reward, passed in [
+        (good, "tests_pass", 1.0, True),
+        (drops_negatives, "partial", 2 / 3, False),  # fails only the negatives case
+        ("x = 1\n", "none", 0.0, False),             # no solve() at all
+    ]:
+        with tempfile.TemporaryDirectory() as d:
+            traj = run_episode(_scn("sum-list"), CodegenEnv("sum-list", workspace_root=d),
+                               ScriptedPolicy(lambda ws, c=code: (ws / "solution.py").write_text(c)))
+            assert (traj.tier, round(traj.reward, 3), traj.passed) == (tier, round(reward, 3), passed), traj.meta
+
+
+def test_translation_episode_equivalence():
+    good = "wc -w | tr -d ' '\n"
+    with tempfile.TemporaryDirectory() as d:
+        traj = run_episode(_scn("wordcount"), TranslateEnv("wordcount", workspace_root=d),
+                           ScriptedPolicy(lambda ws: (ws / "solution.sh").write_text(good)))
+        assert traj.tier == "equivalent" and traj.passed, traj.meta
+    with tempfile.TemporaryDirectory() as d:  # always prints 0 -> only the empty-input case matches
+        traj = run_episode(_scn("wordcount"), TranslateEnv("wordcount", workspace_root=d),
+                           ScriptedPolicy(lambda ws: (ws / "solution.sh").write_text("echo 0\n")))
+        assert traj.tier == "partial" and not traj.passed, traj.meta
+
+
+@pytest.mark.skipif(not HAVE_CC, reason="no C compiler available")
+def test_transpilation_episode_build_and_equivalence():
+    good = ('#include <stdio.h>\n#include <stdlib.h>\n'
+            'int main(int c, char **v){ if(c<3) return 1; printf("%d\\n", atoi(v[1])+atoi(v[2])); return 0; }\n')
+    with tempfile.TemporaryDirectory() as d:
+        traj = run_episode(_scn("add-cli"), TranspileEnv("add-cli", workspace_root=d),
+                           ScriptedPolicy(lambda ws: (ws / "prog.c").write_text(good)))
+        assert traj.tier == "equivalent" and traj.passed, traj.meta
+    with tempfile.TemporaryDirectory() as d:  # does not compile -> build phase fails at grade
+        traj = run_episode(_scn("add-cli"), TranspileEnv("add-cli", workspace_root=d),
+                           ScriptedPolicy(lambda ws: (ws / "prog.c").write_text("not c code\n")))
+        assert traj.tier == "build_failed" and not traj.passed, traj.meta
+
+
+def test_code_task_preflight_rejects_a_broken_ground_truth():
+    from ext.envs.code_tasks import DEFAULT_CODEGEN_ROOT
+    with tempfile.TemporaryDirectory() as root, tempfile.TemporaryDirectory() as d:
+        broken = Path(root) / "sum-list"
+        shutil.copytree(DEFAULT_CODEGEN_ROOT / "sum-list", broken)
+        (broken / "ground_truth" / "solution.py").write_text("def solve(nums):\n    return 0\n")  # wrong
+        with pytest.raises(EnvSetupError, match="did not validate"):
+            CodegenEnv("sum-list", workspace_root=str(d), tasks_root=str(root)).setup_session(_scn("sum-list"))
