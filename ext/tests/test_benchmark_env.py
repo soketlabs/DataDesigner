@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import shutil
+import socket
 import subprocess
 import sys
 import tempfile
@@ -16,7 +17,7 @@ from pathlib import Path
 import pytest
 
 from ext.core.agent_adapter import Policy, run_episode
-from ext.core.env_contract import EnvSetupError, Scenario
+from ext.core.env_contract import EnvSetupError, Scenario, ToolCall
 from ext.core.trajectory import Trajectory, Turn
 from ext.envs.benchmark_env import (
     PRIMITIVES,
@@ -285,3 +286,106 @@ def test_bad_network_or_preset_is_rejected_at_load():
             BenchmarkEnv("badnet", tasks_root=root)
         with pytest.raises(ValueError, match="build_env_preset"):
             BenchmarkEnv("badpreset", tasks_root=root)
+
+
+# --------------------------------------------------------------- live execute + interactive service
+class ExecPolicy(Policy):
+    """Drives the environment through env.execute, turn by turn (no native tools)."""
+
+    name = "exec"
+
+    def __init__(self, commands):
+        self.commands = commands
+
+    def run(self, scenario, env, session_id, max_steps=40):
+        t = Trajectory(scenario_id=scenario.scenario_id, id=scenario.id, engine="agt")
+        t.turns = [Turn(role="user", content=env.agent_view(session_id)["prompt"])]
+        for cmd in self.commands:
+            res = env.execute(session_id, ToolCall(name="bash", arguments={"command": cmd}))
+            t.turns.append(Turn(role="assistant", tool_call={"name": "bash", "arguments": {"command": cmd}}))
+            t.turns.append(Turn(role="tool", tool_result={"status": res.status, "output": res.output}))
+        t.final_answer = "done"
+        return t
+
+
+CLIENT = "python3 docs/client.py"
+SOLVE = [f'code=$({CLIENT} GET /hint | sed "s/^code=//"); {CLIENT} POST /unlock "$code"', f"{CLIENT} POST /arm"]
+
+
+def test_execute_is_stateful_and_never_templated():
+    with tempfile.TemporaryDirectory() as d:
+        env = _bench("toy-defend", Path(d))
+        sid = env.setup_session(_scn("toy-defend"))
+        try:
+            bash = lambda c: env.execute(sid, ToolCall(name="bash", arguments={"command": c}))  # noqa: E731
+            assert bash("echo hi > note.txt").status == "success"
+            assert bash("cat note.txt").output.strip() == "hi"  # state persists across calls
+            # agent text runs verbatim: a template token is NOT resolved to a real path
+            assert bash("echo '{hidden}'").output.strip() == "{hidden}"
+            assert bash("exit 3").status == "error"
+            assert env.execute(sid, ToolCall(name="read", arguments={})).output == "noop:read"
+        finally:
+            env.cleanup(sid)
+
+
+def test_interactive_service_driven_to_ready():
+    with tempfile.TemporaryDirectory() as d:
+        traj = run_episode(_scn("toy-interactive"), _bench("toy-interactive", Path(d)), ExecPolicy(SOLVE))
+        assert traj.tier == "found" and traj.passed, traj.meta
+        assert "service_log" in traj.meta
+
+
+def test_interactive_out_of_order_stays_locked_on_a_fresh_instance():
+    """Arming before unlocking does nothing. It also shows the agent got a fresh
+    service: the preflight's ground-truth run (which reached READY) used another one."""
+    with tempfile.TemporaryDirectory() as d:
+        traj = run_episode(_scn("toy-interactive"), _bench("toy-interactive", Path(d)),
+                           ExecPolicy([f"{CLIENT} POST /arm"]))
+        assert traj.tier == "absent" and not traj.passed, traj.meta
+        assert "state=LOCKED" in traj.meta["grade_detail"]["output"]
+
+
+def test_service_is_stopped_on_cleanup():
+    with tempfile.TemporaryDirectory() as d:
+        env = _bench("toy-interactive", Path(d))
+        sid = env.setup_session(_scn("toy-interactive"))
+        port = int((Path(env.agent_view(sid)["cwd"]) / ".bench_service").read_text().strip().split(":")[1])
+        socket.create_connection(("127.0.0.1", port), timeout=2).close()  # up during the episode
+        env.cleanup(sid)
+        with pytest.raises(OSError):
+            socket.create_connection(("127.0.0.1", port), timeout=2).close()
+
+
+def test_service_that_never_becomes_ready_fails_setup_cleanly():
+    with tempfile.TemporaryDirectory() as root, tempfile.TemporaryDirectory() as d:
+        _tiny_bundle(Path(root), "deadsvc", {
+            "artifact": "none",
+            "service": {"cmd": ["sleep", "30"], "ready_timeout": 1},  # never listens
+            "verify": {"primitive": "exit_code", "cmd": ["true"]},
+        })
+        env = BenchmarkEnv("deadsvc", workspace_root=d, tasks_root=root)
+        with pytest.raises(EnvSetupError, match="ready"):
+            env.setup_session(_scn("deadsvc"))
+        assert not [p for p in Path(d).iterdir() if p.name.startswith("t-deadsvc")]  # workspace removed
+
+
+def test_preflight_rejects_an_already_solved_interactive_task():
+    with tempfile.TemporaryDirectory() as root, tempfile.TemporaryDirectory() as d:
+        shutil.copytree(BENCH_ROOT / "toy-interactive", Path(root) / "solved")
+        spec_path = Path(root) / "solved" / "task.json"
+        spec = json.loads(spec_path.read_text())
+        spec["service"]["cmd"] += ["--start", "READY"]  # starts already in the goal state
+        spec_path.write_text(json.dumps(spec))
+        with pytest.raises(EnvSetupError, match="already satisfied"):
+            BenchmarkEnv("solved", workspace_root=d, tasks_root=root).setup_session(_scn("solved"))
+
+
+def test_unknown_preflight_key_or_bad_service_rejected_at_load():
+    with tempfile.TemporaryDirectory() as root:
+        verify = {"primitive": "exit_code", "cmd": ["true"]}
+        _tiny_bundle(Path(root), "badpf", {"preflight": {"oops": 1}, "verify": verify})
+        _tiny_bundle(Path(root), "badsvc", {"service": {"cmd": "not-a-list"}, "verify": verify})
+        with pytest.raises(ValueError, match="preflight"):
+            BenchmarkEnv("badpf", tasks_root=root)
+        with pytest.raises(ValueError, match="service"):
+            BenchmarkEnv("badsvc", tasks_root=root)

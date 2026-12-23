@@ -103,6 +103,17 @@ egress it needs with `network` (`"none"` by default, or `"setup"` for a
 setup-time fetch); a `"setup"` task is refused up front for a sandbox-isolated
 scenario rather than failing mid-build.
 
+**Interactive targets.** A bundle can declare a `service`: a long-running local
+process (loopback only, on a free port) that the agent talks to turn by turn — a
+REPL, a stateful controller, a game. The preflight and each episode get their
+own fresh instance, and its whole process group is stopped on cleanup.
+`execute` is live: a `bash` call runs verbatim in the workspace (never
+templated), so an agent bound to `execute` can drive the target step by step.
+With `artifact: "none"` the final environment state is what gets graded, and a
+`preflight.run` ground-truth sequence must reach the goal while the pristine
+state must not (the task is rejected if it is already solved).
+`toy-interactive` is the sample.
+
 ```bash
 # compile the sample catalog and route it (agt → execute → sandbox)
 python3 -m ext.runner.run compile ext/envs/bench_tasks/bench_catalog.csv ext/catalog/bench
