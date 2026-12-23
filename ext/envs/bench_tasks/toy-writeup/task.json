@@ -1,0 +1,22 @@
+{
+  "benchmark": "toybench",
+  "workflow": "subjective",
+  "language": "english",
+  "title": "Explain a fixed limiter bug to a non-technical manager",
+  "description": "A request limiter accepted negative request counts; the fix now rejects anything outside the documented range 0..100. Write answer.md: a short summary (under 150 words) for a non-technical manager covering what was wrong, what the risk was, and what changed. Avoid jargon.",
+  "agent_input": [],
+  "readonly_inputs": [],
+  "artifact": "answer.md",
+  "phases": [],
+  "verify": {
+    "primitive": "judge",
+    "pass_threshold": 0.7,
+    "cwd": "{spine}",
+    "cmd": ["{python}", "-m", "ext.runner.bench_judge",
+            "--rubric", "{bundle}/rubric.json",
+            "--task-json", "{bundle}/task.json",
+            "--answer", "{workspace}/answer.md"]
+  },
+  "hidden": ["rubric.json"],
+  "timeout": 300
+}
