@@ -114,6 +114,18 @@ With `artifact: "none"` the final environment state is what gets graded, and a
 state must not (the task is rejected if it is already solved).
 `toy-interactive` is the sample.
 
+**Subjective grading.** Quality or helpfulness has no exact checker, so the
+`judge` primitive runs a scorer command that prints a JSON verdict
+(`{"reward": 0..1, ...}`), and `verify.pass_threshold` (default 1.0; e.g. 0.7)
+decides whether that reward passes — which also gives any primitive partial
+credit. `ext.runner.bench_judge` is the built-in LLM rubric scorer, reusing
+`core/rubric.py` and the usual `LLM_ENDPOINT`/`LLM_MODEL`: it takes the task text
+from the bundle's `task.json` (never the agent-writable `TASK.md`), passes the
+answer as defanged, delimited data, and reports `no_answer` or `judge_error`
+instead of crashing. `toy-writeup` is the sample; it has no preflight, so setting
+up an episode makes no LLM call (opt in with `artifact_from` if you want the
+ground-truth answer judged per episode).
+
 ```bash
 # compile the sample catalog and route it (agt → execute → sandbox)
 python3 -m ext.runner.run compile ext/envs/bench_tasks/bench_catalog.csv ext/catalog/bench

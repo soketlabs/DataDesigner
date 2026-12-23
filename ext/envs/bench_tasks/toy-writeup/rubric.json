@@ -1,0 +1,14 @@
+{
+  "criteria": [
+    {
+      "name": "correctness",
+      "description": "Does the summary accurately state the bug (negative counts were allowed), the risk it posed, and the fix (anything outside 0..100 is now rejected)?",
+      "options": {"1": "Wrong or misleading", "3": "Partly accurate", "5": "Fully accurate"}
+    },
+    {
+      "name": "communication",
+      "description": "Is it clear, concise (under 150 words) and free of jargon for a non-technical manager?",
+      "options": {"1": "Unclear or jargon-heavy", "3": "Mostly clear", "5": "Clear and concise"}
+    }
+  ]
+}
