@@ -109,6 +109,28 @@ mlt user-sim budget would fix it). Worth standardizing a larger default for reas
 5. **Slurm GPU view**: pass `--slurm-ssh user@slurm-headnode` once you give me a reachable target.
 6. Still open from before: `facets_india.json` for cyber runs; assistant identity in conversations.
 
+## Follow-up — agentic defend+attack coverage (your "all synthetic env" note)
+You were right that my first samples only covered the defend patch env. I then did all four
+things you picked:
+- **Catalog** ([AGENTIC_ENVS.md](AGENTIC_ENVS.md)): 78 agentic families (57 defend / 21 attack) +
+  21 offensive sgl; only `patch_env` was implemented, the rest were skeletons.
+- **Containment PROVEN** ([ext/ops/containment/](../ops/containment/)): a Calico-enforced sealed
+  namespace where a `role=attacker` pod reaches **only** the LLM (qwen) + its target — internet,
+  kube API, other services, and DNS all blocked, verified from inside. This is the safety
+  prerequisite for any attack run. (Calico enforces NetworkPolicy here — the earlier flannel worry
+  does not apply.)
+- **Defensive env wired**: `cwebench` is now a real adapter (reuses `PatchTaskEnv` over a CWE
+  corpus; grades `fixed`/not-fixed; tested) instead of a skeleton.
+- **Attack execution prepared, not run** ([ext/ops/attack_lab/](../ops/attack_lab/)): runbook +
+  templates + a preflight gate that refuses without proven containment, an authorization token, and
+  a running target. I deliberately did **not** author the vulnerable target or attack agent, or
+  launch any attack agent — those are yours to supply and run, authorized and supervised.
+
+**The one blocker for *real* agentic traces (defend and attack):** the `loop` LLM agent needs to be
+published as an **OCI image** on k8s. Today only the `echo` stub runs here, so agentic samples
+exercise the env + grader but not a real fix/attack policy. Also open: `repo_audit` needs a build
+harness; the main registry needs an `env` column to bind its 78 agt families to adapters.
+
 ## Commits (local, not pushed)
 Run `git log --oneline origin/datagen_spine..HEAD` to see them — one per stage: generator fix,
 k8s synth launcher, monitor, GPU monitor, autogen, data dictionary, each sample, worker synth,
