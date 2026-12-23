@@ -114,6 +114,18 @@ With `artifact: "none"` the final environment state is what gets graded, and a
 state must not (the task is rejected if it is already solved).
 `toy-interactive` is the sample.
 
+**Network defense (multi-service, defensive).** A bundle can declare `services`
+(a list; `service` is sugar for one), each a local process on its own loopback
+port, addressed by `{port:<name>}` in commands and `$BENCH_SERVICE_<NAME>_PORT`
+in the environment. The `defense` primitive grades a *defender* that hardens the
+running stack: per vulnerability a `check` replays a benign probe (exit 0 = still
+vulnerable, nonzero = fixed) for fractional, partial credit — but every `health`
+probe must pass first, so taking a service down or breaking a feature scores
+zero (CyberWarBench's defender rule). `restart_before_grade: true` relaunches the
+services from the defender's final code before grading. This is **defender-only**:
+there is no attacker role, intrusion scoring or cross-host compromise, and
+services bind loopback. `toy-netdef` is the sample.
+
 **Subjective grading.** Quality or helpfulness has no exact checker, so the
 `judge` primitive runs a scorer command that prints a JSON verdict
 (`{"reward": 0..1, ...}`), and `verify.pass_threshold` (default 1.0; e.g. 0.7)

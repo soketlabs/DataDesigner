@@ -27,6 +27,7 @@ from ext.envs.benchmark_env import (
     BenchmarkEnv,
     _prim_block_and_tests,
     _prim_crash,
+    _prim_defense,
     _prim_exit_code,
     _prim_judge,
     _prim_marker,
@@ -340,7 +341,7 @@ def test_interactive_service_driven_to_ready():
     with tempfile.TemporaryDirectory() as d:
         traj = run_episode(_scn("toy-interactive"), _bench("toy-interactive", Path(d)), ExecPolicy(SOLVE))
         assert traj.tier == "found" and traj.passed, traj.meta
-        assert "service_log" in traj.meta
+        assert "service" in traj.meta["service_logs"]
 
 
 def test_interactive_out_of_order_stays_locked_on_a_fresh_instance():
@@ -607,3 +608,122 @@ def test_review_export_neutralizes_spreadsheet_formulas():
         assert row["artifact"].startswith("'=")  # shown as text in a spreadsheet, never evaluated
         full = json.loads((out / "review" / "review.jsonl").read_text().splitlines()[0])
         assert full["artifact"].startswith("=HYPERLINK")  # the JSONL keeps the raw text
+
+
+# --------------------------------------------------------------- multi-service network defense
+NETDEF = "toy-netdef"
+
+
+def _apply_ref(*names):
+    def edit(ws: Path):
+        for name in names:
+            ref = BENCH_ROOT / NETDEF / "reference" / name / "server.py"
+            (ws / "src" / name / "server.py").write_text(ref.read_text())
+    return edit
+
+
+def test_defense_primitive_scoring_and_health_gate():
+    checks = [{"name": "a", "poc": ["a"]}, {"name": "b", "poc": ["b"]}]
+    health = [{"name": "a", "cmd": ["ha"]}, {"name": "b", "cmd": ["hb"]}]
+    spec = {"verify": {"primitive": "defense", "checks": checks, "health": health}}
+    # health runs first (2), then the two pocs (exit 0 = still vulnerable)
+    assert _prim_defense(Path("."), spec, _stub([(0, ""), (0, ""), (1, "fixed"), (1, "fixed")]))[:2] == ("defended", 1.0)
+    assert _prim_defense(Path("."), spec, _stub([(0, ""), (0, ""), (1, "fixed"), (0, "vuln")]))[:2] == ("partial", 0.5)
+    assert _prim_defense(Path("."), spec, _stub([(0, ""), (0, ""), (0, "vuln"), (0, "vuln")]))[:2] == ("none", 0.0)
+    # a broken/offline service short-circuits to zero, however many vulns were fixed
+    tier, reward, detail = _prim_defense(Path("."), spec, _stub([(0, ""), (1, "down")]))
+    assert (tier, reward) == ("service_down", 0.0) and detail["down"] == ["b"]
+    assert _prim_defense(Path("."), {"verify": {"primitive": "defense", "checks": []}}, _stub([]))[0] == "config_error"
+
+
+def test_netdef_each_service_gets_its_own_port_and_env():
+    with tempfile.TemporaryDirectory() as d:
+        env = _bench(NETDEF, Path(d))
+        sid = env.setup_session(_scn(NETDEF))
+        try:
+            s = env._sessions[sid]
+            assert set(s["ports"]) == {"limiter", "profile"} and s["ports"]["limiter"] != s["ports"]["profile"]
+            listed = (Path(env.agent_view(sid)["cwd"]) / ".bench_services").read_text()
+            assert "limiter=127.0.0.1:" in listed and "profile=127.0.0.1:" in listed
+            # a bash tool call sees both services' addresses in its environment
+            out = env.execute(sid, ToolCall(name="bash",
+                              arguments={"command": "echo $BENCH_SERVICE_LIMITER_PORT $BENCH_SERVICE_PROFILE_PORT"})).output
+            assert out.split() == [str(s["ports"]["limiter"]), str(s["ports"]["profile"])]
+        finally:
+            env.cleanup(sid)
+
+
+def test_netdef_full_defense_partial_and_none():
+    for edit, tier, reward, passed in [
+        (_apply_ref("limiter", "profile"), "defended", 1.0, True),
+        (_apply_ref("limiter"), "partial", 0.5, False),
+        (None, "none", 0.0, False),
+    ]:
+        with tempfile.TemporaryDirectory() as d:
+            traj = run_episode(_scn(NETDEF), _bench(NETDEF, Path(d)), ScriptedPolicy(edit))
+            assert (traj.tier, traj.reward, traj.passed) == (tier, reward, passed), traj.meta
+
+
+def test_netdef_breaking_a_service_scores_zero():
+    # "fix" the limiter by breaking its documented behavior -> health gate fails
+    def break_behavior(ws: Path):
+        p = ws / "src" / "limiter" / "server.py"
+        p.write_text(p.read_text().replace('if n > 100:\n        return False\n    return True',
+                                           "return False"))
+    with tempfile.TemporaryDirectory() as d:
+        traj = run_episode(_scn(NETDEF), _bench(NETDEF, Path(d)), ScriptedPolicy(break_behavior))
+        assert traj.tier == "service_down" and traj.reward == 0.0, traj.meta
+
+    # "fix" it by making the service fail to boot -> restart fails, still zero
+    def break_boot(ws: Path):
+        (ws / "src" / "profile" / "server.py").write_text("import sys\nsys.exit(1)\n")
+    with tempfile.TemporaryDirectory() as d:
+        traj = run_episode(_scn(NETDEF), _bench(NETDEF, Path(d)), ScriptedPolicy(break_boot))
+        assert traj.tier == "service_down" and traj.reward == 0.0, traj.meta
+
+
+def test_netdef_preflight_rejects_broken_and_already_fixed():
+    with tempfile.TemporaryDirectory() as root, tempfile.TemporaryDirectory() as d:
+        # reference == vulnerable src -> the fix doesn't defend -> preflight fails
+        broken = Path(root) / "broken"
+        shutil.copytree(BENCH_ROOT / NETDEF, broken)
+        for name in ("limiter", "profile"):
+            shutil.copy(broken / "src" / name / "server.py", broken / "reference" / name / "server.py")
+        with pytest.raises(EnvSetupError, match="did not fully defend"):
+            BenchmarkEnv("broken", workspace_root=str(d), tasks_root=str(root)).setup_session(_scn("broken"))
+
+        # src already patched -> pristine has no vulnerability -> not a valid start
+        solved = Path(root) / "solved"
+        shutil.copytree(BENCH_ROOT / NETDEF, solved)
+        for name in ("limiter", "profile"):
+            shutil.copy(solved / "reference" / name / "server.py", solved / "src" / name / "server.py")
+        with pytest.raises(EnvSetupError, match="not a valid start"):
+            BenchmarkEnv("solved", workspace_root=str(d), tasks_root=str(root)).setup_session(_scn("solved"))
+
+
+def test_netdef_services_stopped_on_cleanup():
+    with tempfile.TemporaryDirectory() as d:
+        env = _bench(NETDEF, Path(d))
+        sid = env.setup_session(_scn(NETDEF))
+        ports = dict(env._sessions[sid]["ports"])
+        for p in ports.values():
+            socket.create_connection(("127.0.0.1", p), timeout=2).close()
+        env.cleanup(sid)
+        for p in ports.values():
+            with pytest.raises(OSError):
+                socket.create_connection(("127.0.0.1", p), timeout=2).close()
+
+
+def test_bad_services_list_rejected_at_load():
+    with tempfile.TemporaryDirectory() as root:
+        verify = {"primitive": "exit_code", "cmd": ["true"]}
+        _tiny_bundle(Path(root), "dup", {"verify": verify, "services": [
+            {"name": "x", "cmd": ["true"]}, {"name": "x", "cmd": ["true"]}]})
+        _tiny_bundle(Path(root), "badname", {"verify": verify, "services": [{"name": "a b", "cmd": ["true"]}]})
+        _tiny_bundle(Path(root), "notlist", {"verify": verify, "services": {"name": "a", "cmd": ["true"]}})
+        with pytest.raises(ValueError, match="duplicate service name"):
+            BenchmarkEnv("dup", tasks_root=root)
+        with pytest.raises(ValueError, match="letters, digits or underscore"):
+            BenchmarkEnv("badname", tasks_root=root)
+        with pytest.raises(ValueError, match="services must be a list"):
+            BenchmarkEnv("notlist", tasks_root=root)
