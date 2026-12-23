@@ -1,48 +1,45 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 Soket Labs. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""CWE-bench EnvAdapter — the first concrete adapter.
+"""CWE-bench EnvAdapter — locate-and-fix a planted CWE, graded by re-running the verifier.
 
-Input: a CWE workbook / list (one row per CWE task). Each scenario is a code
-container seeded with a known-vulnerable snippet for that CWE. The agent must
-locate + fix it; ``grade`` re-runs the verifier (the vuln no longer triggers,
-tests still pass). This reuses the cybergym per-task Docker + MCP setup/exec/grade
-pattern — CWE-bench is "just another benchmark adapter".
+A CWE-bench task is the **same bundle shape** as a defend task (``task.json``, ``src/``,
+``hidden/poc.py`` + ``hidden/test.py``, ``reference/``) — which is exactly what Stage-6a
+synthesis emits. So CWE-bench is "just another corpus" for the proven ``PatchTaskEnv``
+lifecycle rather than a separate container stack: this adapter **reuses** PatchTaskEnv's
+``setup_session`` (copy ``src/`` into a fresh workspace, confirm the exploit reproduces,
+write ``TASK.md``), ``execute`` (the agent's native tools edit the workspace), ``grade``
+(run the hidden exploit + tests → tiered reward), and ``cleanup``.
 
-The container wiring (build image, bind loop tools -> execute) is the Phase 1
-integration step; the methods below define the exact contract that step fills.
+Corpus: defaults to the ``defend_tasks`` set; point ``CWEBENCH_TASKS_ROOT`` (or pass
+``tasks_root=``) at a larger corpus — e.g. the Stage-6a ``admitted/`` bundles — to scale
+CWE coverage without touching this code. Purely defensive (``requires_authorization = False``).
 """
 
 from __future__ import annotations
 
-import uuid
+import os
+from pathlib import Path
 
-from ext.core.env_contract import EnvAdapter, Grade, Scenario, ToolCall, ToolResult
+from ext.envs.patch_env import TASKS_ROOT, PatchTaskEnv, available_tasks
+
+DEFAULT_CWE_ROOT = Path(os.environ.get("CWEBENCH_TASKS_ROOT", str(TASKS_ROOT)))
 
 
-class CweBenchEnv(EnvAdapter):
+class CweBenchEnv(PatchTaskEnv):
+    """CWE-bench over a corpus of CWE bundles. Same contract as PatchTaskEnv."""
+
     name = "cwebench"
     requires_authorization = False
 
-    def __init__(self, image_registry: str | None = None, runtime: str = "podman"):
-        self.image_registry = image_registry
-        self.runtime = runtime
-        self._sessions: dict[str, dict] = {}
+    def __init__(
+        self,
+        task: str,
+        workspace_root: str | os.PathLike[str] | None = None,
+        tasks_root: str | os.PathLike[str] | None = None,
+    ) -> None:
+        super().__init__(task, workspace_root=workspace_root, tasks_root=Path(tasks_root or DEFAULT_CWE_ROOT))
 
-    def setup_session(self, scenario: Scenario) -> str:
-        # Phase 1: `podman run` the per-CWE image; record container id here.
-        sid = uuid.uuid4().hex
-        self._sessions[sid] = {"scenario": scenario, "container": None}
-        return sid
 
-    def execute(self, session_id: str, call: ToolCall) -> ToolResult:
-        # Phase 1: forward call into the container (exec bash / read / write / run-tests).
-        if session_id not in self._sessions:
-            return ToolResult(status="error", output="unknown session")
-        return ToolResult(status="success", output=f"[cwebench:{self.runtime}] would exec {call.name}", extra={"pending_container": True})
-
-    def grade(self, session_id: str, scenario: Scenario) -> Grade:
-        # Phase 1: run the CWE verifier (vuln suppressed + tests pass) -> tiered reward.
-        return Grade(reward=0.0, passed=False, tier="", detail={"pending": "verifier not yet wired"})
-
-    def cleanup(self, session_id: str) -> None:
-        self._sessions.pop(session_id, None)
+def available_cwe_tasks(root: str | os.PathLike[str] | None = None) -> list[str]:
+    """CWE-bench task names available in the corpus (default: CWEBENCH_TASKS_ROOT/defend_tasks)."""
+    return available_tasks(Path(root or DEFAULT_CWE_ROOT))
