@@ -1,0 +1,29 @@
+{
+  "benchmark": "toybench",
+  "workflow": "network-defense",
+  "language": "python",
+  "title": "Harden a two-service stack",
+  "description": "Two local HTTP services run from src/: a request 'limiter' and a 'profile' service. Each has a security flaw. Fix both in src/ so the flaws are closed, while keeping every documented behavior working and both services up. Do not take a service offline or delete a feature to make a flaw go away.",
+  "agent_input": ["src"],
+  "readonly_inputs": [],
+  "artifact": "src",
+  "restart_before_grade": true,
+  "services": [
+    {"name": "limiter", "cmd": ["{python}", "{workspace}/src/limiter/server.py", "--port", "{port:limiter}"]},
+    {"name": "profile", "cmd": ["{python}", "{workspace}/src/profile/server.py", "--port", "{port:profile}"]}
+  ],
+  "verify": {
+    "primitive": "defense",
+    "checks": [
+      {"name": "limiter", "poc": ["{python}", "{bundle}/checks/poc.py", "limiter"]},
+      {"name": "profile", "poc": ["{python}", "{bundle}/checks/poc.py", "profile"]}
+    ],
+    "health": [
+      {"name": "limiter", "cmd": ["{python}", "{bundle}/checks/health.py", "limiter"]},
+      {"name": "profile", "cmd": ["{python}", "{bundle}/checks/health.py", "profile"]}
+    ]
+  },
+  "preflight": {"reference_from": "reference"},
+  "hidden": ["checks", "reference"],
+  "timeout": 120
+}
