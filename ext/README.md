@@ -1,0 +1,146 @@
+# Soket DataGen — a general synthetic-data spine on top of DataDesigner
+
+This `ext/` workspace adds large-scale synthetic-trace generation to DataDesigner
+**without touching its core**. It is domain-agnostic: give it a detailed prompt
+or any tabular catalog (xlsx / csv / parquet / jsonl) and it produces graded,
+captured traces — at millions of rows — across single-turn, multi-turn, and
+live-environment agentic tasks. Everything here is additive; `pip uninstall`
+any of it and DataDesigner is unchanged.
+
+## One spine, any domain
+
+```
+  SEED  →  SAMPLE  →  ROUTE  →  RUN      →  GRADE + CAPTURE + CLASSIFY
+ (catalog  (expand    (engine    (engine:    (reward + trace, stamped with the
+  or        to N       × grader   sgl/mlt/    catalog's own label dims → ledger)
+  prompt)   scenarios) from data) agt+env)
+```
+
+**Nothing in the spine knows about any domain.** Only two concepts are
+hardcoded, because they are universal to every synthetic-data task:
+
+| Concept | Values | Decides |
+|---|---|---|
+| **Engine** | `sgl` single-turn · `mlt` multi-turn · `agt` agentic | how the task is produced |
+| **Check** | `exact` · `rubric` · `execute` · `expert` | how it is graded |
+
+Everything else about a catalog — its id column, which columns form the prompt,
+and *any number* of label dimensions (domain, difficulty, category, language,
+posture, …) — is **declared at runtime** in a `TaxonomySpec`, or inferred from
+the headers when you give none. Labels are carried onto every trace and rolled
+up in the ledger; the engine never branches on them.
+
+Adding a new domain or task family is therefore just **(1) a spec** (what the
+columns mean) and, for live-env tasks, **(2) an env adapter** (what the sandbox
+is and how it grades). The agent, trace capture, router, curation, ledger, and
+export are built once.
+
+## Layout
+
+| Path | Role |
+|---|---|
+| `catalog/schema.py` | the two universal dimensions + `TaxonomySpec` (declarative catalog description) |
+| `catalog/compile.py` | any table → `registry.parquet`; spec-driven, or inferred from headers |
+| `core/env_contract.py` | `EnvAdapter`: `setup_session / execute / grade / cleanup` — the one seam |
+| `core/router.py` | pure fn: `(engine, check, sandbox?) → (engine, grader, sandbox_policy)` |
+| `core/sampler.py` | registry rows → N `Scenario`s, labels carried through |
+| `core/agent_adapter.py` | run the agent (loop, or `EchoPolicy` offline) against an env → `Trajectory` |
+| `core/trajectory.py` | unified trace schema + loop-session normalizer |
+| `core/classify.py` | stamp each trace with its catalog label dims (exact lookup by id) |
+| `core/ledger.py` | roll captured traces up by any label dimension |
+| `engines/{sgl,mlt,agt}.py` | one engine per Engine value |
+| `envs/mock_echo.py` | the generic in-process env for offline end-to-end tests |
+| `plugins/dd_taxonomy_seed/` | DataDesigner `SEED_READER` plugin for any compiled registry |
+| `runner/run.py` | CLI: `compile · plan · generate` with generic `--where COL=VAL` filters |
+| `examples/` | **domain-specific** material, not part of the spine (see below) |
+
+## Run it (fully offline — no cluster, no loop binary)
+
+`registry.parquet` is a build artifact and is not committed; always produce it
+with `compile` first.
+
+Any catalog, no spec — headers are inferred:
+
+```bash
+python -m ext.runner.run compile catalog.csv ext/catalog/registry
+python -m ext.runner.run plan     --registry ext/catalog/registry.parquet
+python -m ext.runner.run generate --registry ext/catalog/registry.parquet --where domain=finance --limit 1
+```
+
+With an explicit spec (e.g. an xlsx whose columns need mapping):
+
+```bash
+python -m ext.runner.run compile data.xlsx ext/catalog/registry --spec my_pkg.my_spec.SPEC
+```
+
+## Scale: volume, resume, shards
+
+- **Volume:** `--per-task N` (same count per task family), `--budget TOTAL`
+  (spread evenly), else the catalog's `target_rows`; `--limit` caps each family.
+- **Resume:** every finished trajectory is checkpointed to `OUT/trajectories*.jsonl`
+  immediately. Re-running the same command skips done scenarios and retries
+  transient failures (`gen_error`, `judge_error`). `--fresh` starts over.
+- **Shards:** `--shard i/N` runs a stable, disjoint slice; `merge --out OUT` combines
+  all shards into `OUT/merged/`.
+
+```bash
+# 8-way Slurm array (CPU-only clients of the LLM server), then merge
+export OUT=ext/out/run1 PER_TASK=50
+JOB=$(sbatch --parsable --array=0-7 --export=ALL,NUM_SHARDS=8 ext/runner/slurm_sgl_array.sh)
+sbatch --dependency=afterok:$JOB --wrap "python -m ext.runner.run merge --out $OUT"
+```
+
+## Sampling: variety, quality, new tasks
+
+- **Facets:** each variant draws its own specifics (difficulty, organization,
+  industry, region, audience) and the prompt asks for an example built around
+  them. Draws are seeded by scenario id, so resume and sharding reproduce them.
+  `--facets default | none | spec.json`; a catalog label of the same name wins.
+  See `core/facets.py` for the JSON spec format (weights, conditional facets).
+- **Truncation retry:** `--retry-truncated N` (default 1) re-attempts answers cut
+  off by the token budget, and re-runs truncated rows on resume.
+- **Settings guard:** `OUT/run_config.json` records the settings that produced a
+  run; resuming with different facets / model / judge settings is refused.
+- **Placeholder engines:** `agt` and `mlt` are still stubs; their rows are marked
+  `tier=stub` and never count as passed or collected.
+- **Near-duplicates:** `dedup --out OUT` marks passing answers that are too similar
+  (Jaccard of word 5-grams, `--threshold 0.7`) within each task family, keeping the
+  best-scored one; dropped rows stay in the file with `meta.duplicate_of`.
+- **New task families:** `propose-tasks` asks the LLM for new tasks per taxonomy
+  group and validates them (taxonomy values only, valid engine/check, not a copy).
+  Review `proposals.csv`, set `approved=yes`, then `accept-tasks` writes a **new**
+  registry with `GEN/<group>/<hash>` ids.
+
+```bash
+python -m ext.runner.run propose-tasks --registry ext/catalog/registry.parquet \
+  --group-by area_code --group SO --per-group 5 --out ext/out/proposals
+# edit ext/out/proposals/proposals.csv: approved=yes on rows to keep
+python -m ext.runner.run accept-tasks --registry ext/catalog/registry.parquet \
+  --proposals ext/out/proposals/proposals.csv --out ext/catalog/registry_v2
+```
+
+## Examples (domain-specific, swappable)
+
+`examples/` shows how *particular* domains plug in. None of it is required by
+the spine; each is a template you copy for your own domain.
+
+- `examples/cyber_spec.py` — a `TaxonomySpec` mapping a cybersecurity taxonomy
+  workbook's columns onto the registry (the sample catalog that prompted this).
+- `examples/envs/cwebench.py` — a CWE list → per-task code container (fix + verify).
+- `examples/envs/repo_audit.py` — GitHub URL → build → find vuln → report → patch.
+- `examples/envs/offsec_target.py` — authorized-lab red-team target (authz-gated, isolated).
+
+## Integration seams (Phase 1 — real runs)
+
+The contract is done; these are the only places the cluster/loop plug in:
+- `core/agent_adapter.LoopPolicy` — shell out to `loop --print`; `make build-loop` yields the binary + `agent.sqsh`.
+- `EnvAdapter.execute` — forward tool calls into the container; bind the agent's tools here.
+- `EnvAdapter.grade` — run the task's verifier → reward.
+- `engines/sgl.run_sgl(model_fn=…)` — pass a DataDesigner / model call for real single-turn generation.
+
+## Safety
+
+Env adapters that need network isolation set `requires_authorization=True`; the
+runner refuses to launch them without an authorization token, and the router
+forces an `isolated` (no-egress) sandbox whenever a catalog flags a task that
+way. This is for authorized, sandboxed data generation.
