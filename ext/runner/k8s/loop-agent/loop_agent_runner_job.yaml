@@ -1,0 +1,69 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 Soket Labs. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Run REAL agentic (--agent loop) episodes on k8s. This is the runnable counterpart to the
+# loop-agent OCI image: because this cluster's registry is a pull-through cache (no custom
+# push), the image can't be distributed here, so the pod uses a cache-pullable ubuntu:22.04
+# and mounts the loop binary from shared /projects (ubuntu already provides the glibc the ELF
+# needs; host /usr gives python3 + gcc for defend builds). Once a pushable registry exists,
+# swap `image:` for the built loop-agent image and drop the loop/usr mounts.
+#
+# DEFENSIVE defend run (qwen, worker pod, standard sandbox). For OFFENSIVE episodes use the
+# sealed dd-attack-lab namespace + ext/ops/attack_lab/ (authorization + proven containment).
+# Launch it yourself (it runs LLM-written shell): kubectl apply -f this.
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: dd-loop-defend
+  namespace: default
+  labels: { app: dd-loop-defend, pipeline: datadesigner }
+spec:
+  backoffLimit: 1
+  completions: 1
+  parallelism: 1
+  template:
+    metadata:
+      labels: { app: dd-loop-defend }
+    spec:
+      restartPolicy: Never
+      securityContext: { runAsUser: 1021, runAsGroup: 1021, supplementalGroups: [1007, 1022] }
+      containers:
+      - name: loop
+        image: ubuntu:22.04
+        imagePullPolicy: IfNotPresent
+        command:
+        - /usr/bin/bash
+        - -c
+        - |
+          set -uo pipefail
+          REPO=/projects/data/datasets/code_data/saravanan/DataDesigner
+          cd "$REPO"
+          export PYTHONPATH="$REPO/.pydeps-py310:$REPO" PYTHONDONTWRITEBYTECODE=1 HOME=/tmp
+          export DATAGEN_SANDBOXED=1 DATAGEN_WORKSPACE=/tmp/datagen-ws
+          export LOOP_BIN=/projects/data/datasets/code_data/saravanan/cybergym_synthetic/synthetic_data_gen/vendor/loop-target/release/loop
+          mkdir -p "$DATAGEN_WORKSPACE"
+          echo "=== loop agent on $(hostname): loop=$($LOOP_BIN --version 2>&1 | head -1) ==="
+          exec /usr/bin/python3 -u -m ext.runner.run generate \
+            --registry ext/catalog/defend_registry.parquet \
+            --agent loop --loop-bin "$LOOP_BIN" --agent-timeout 1800 \
+            --budget 3 --limit 1 --concurrency 1 \
+            --out ext/out/samples/agt_defend_loop
+        env:
+        - { name: LLM_ENDPOINT, value: "http://10.150.6.194:8000/v1" }   # in-cluster qwen
+        - { name: LLM_MODEL,    value: "qwen3.5-35b-a3b" }
+        - { name: LLM_API_KEY,  value: "EMPTY" }
+        resources: { requests: { cpu: "2", memory: "4Gi" }, limits: { cpu: "4", memory: "8Gi" } }
+        volumeMounts:
+        - { name: repo, mountPath: /projects/data/datasets/code_data/saravanan/DataDesigner, readOnly: true }
+        - { name: vendor, mountPath: /projects/data/datasets/code_data/saravanan/cybergym_synthetic/synthetic_data_gen/vendor, readOnly: true }
+        - { name: out,  mountPath: /projects/data/datasets/code_data/saravanan/DataDesigner/ext/out/samples/agt_defend_loop }
+        - { name: usr-bin, mountPath: /usr/bin, readOnly: true }
+        - { name: usr-lib, mountPath: /usr/lib, readOnly: true }
+        - { name: usr-include, mountPath: /usr/include, readOnly: true }
+      volumes:
+      - { name: repo,   hostPath: { path: /projects/data/datasets/code_data/saravanan/DataDesigner, type: Directory } }
+      - { name: vendor, hostPath: { path: /projects/data/datasets/code_data/saravanan/cybergym_synthetic/synthetic_data_gen/vendor, type: Directory } }
+      - { name: out,    hostPath: { path: /projects/data/datasets/code_data/saravanan/DataDesigner/ext/out/samples/agt_defend_loop, type: DirectoryOrCreate } }
+      - { name: usr-bin, hostPath: { path: /usr/bin, type: Directory } }
+      - { name: usr-lib, hostPath: { path: /usr/lib, type: Directory } }
+      - { name: usr-include, hostPath: { path: /usr/include, type: Directory } }
