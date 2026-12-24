@@ -1,0 +1,12 @@
+{
+  "difficulty": {"values": ["easy", "medium", "hard"], "weights": [1, 2, 1]},
+  "organization": {"values": ["individual / household", "small business", "mid-size company", "large enterprise",
+                              "bank or NBFC", "government department", "PSU", "university or college", "hospital"]},
+  "industry": {"values": ["banking and payments (UPI)", "insurance", "healthcare", "manufacturing", "retail and e-commerce",
+                          "IT services and SaaS", "telecom", "energy and utilities", "education", "public sector"]},
+  "region": {"values": ["Maharashtra (Mumbai/Pune)", "Karnataka (Bengaluru)", "Delhi NCR", "Tamil Nadu (Chennai)",
+                        "Telangana (Hyderabad)", "West Bengal (Kolkata)", "Gujarat (Ahmedabad)", "Kerala (Kochi)",
+                        "Uttar Pradesh (Lucknow)", "a tier-3 town"]},
+  "audience": {"values": ["a technical peer", "a team lead", "a non-technical manager", "an executive",
+                          "an auditor or compliance reviewer", "a member of the public"]}
+}
