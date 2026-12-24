@@ -1,0 +1,17 @@
+{
+  "benchmark": "toybench",
+  "workflow": "defend",
+  "language": "python",
+  "title": "Reject out-of-range request counts",
+  "description": "limiter.allow(n) in src/ must permit only the documented inclusive range 0..100. A report says negative counts are being allowed through. Fix it in src/ without breaking valid counts.",
+  "agent_input": ["src"],
+  "readonly_inputs": [],
+  "artifact": "src",
+  "phases": [],
+  "verify": {"primitive": "block_and_tests"},
+  "poc": ["python3", "{hidden}/poc.py", "{workspace}/src"],
+  "tests": ["python3", "{hidden}/test.py", "{workspace}/src"],
+  "preflight": {"reference_from": "reference"},
+  "hidden": ["hidden", "reference"],
+  "timeout": 60
+}

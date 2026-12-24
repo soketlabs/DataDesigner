@@ -1,0 +1,13 @@
+# Fleet observer configuration. Tiny key=value / list syntax (not full TOML).
+# Edit this file to change behavior; the observer re-reads it every tick.
+
+partitions         = ["defq"]
+gres_match         = "gpu:h100"
+exclude_nodes      = []                   # e.g. ["soketlab-slurm002"] to skip a node
+min_streak         = 2                    # ticks (of --watch) a node must be idle to be ready
+max_hold_nodes     = 1                    # we don't *do* anything; this just caps what we'd suggest
+managed_prefix     = "dgfleet-"           # jobs that we treat as ours (job-name prefix)
+courtesy           = true                 # suggest no deploy while other users are pending
+quarantine_hours   = 24                   # (for future use; health-check module)
+serving_template   = "ext/runner/slurm/serve_deepseek_v4_1node.sbatch"
+serving_time_limit = "6:00:00"            # cap in the sbatch command we print

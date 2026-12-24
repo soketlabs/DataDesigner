@@ -1,0 +1,23 @@
+{
+  "benchmark": "toybench",
+  "workflow": "interactive",
+  "language": "http",
+  "title": "Bring the local controller to READY",
+  "description": "A local controller service for this task is running. It starts LOCKED. Its API is described in docs/README.md. Interact with it to bring it to the READY state.",
+  "agent_input": ["docs"],
+  "readonly_inputs": ["service"],
+  "artifact": "none",
+  "service": {
+    "cmd": ["python3", "{readonly}/service/server.py", "--port", "{service_port}"],
+    "cwd": "{readonly}/service",
+    "ready_timeout": 10
+  },
+  "verify": {
+    "primitive": "marker",
+    "marker": "state=READY",
+    "cmd": ["python3", "{readonly}/service/client.py", "GET", "/state"]
+  },
+  "preflight": {"run": ["bash", "{bundle}/ground_truth/solve.sh", "{readonly}/service/client.py"]},
+  "hidden": ["ground_truth"],
+  "timeout": 60
+}

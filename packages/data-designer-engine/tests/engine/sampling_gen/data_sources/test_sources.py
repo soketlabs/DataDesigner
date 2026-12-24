@@ -10,6 +10,7 @@ import pytest
 
 import data_designer.lazy_heavy_imports as lazy
 from data_designer.config.sampler_params import (
+    BernoulliMixtureSamplerParams,
     BernoulliSamplerParams,
     CategorySamplerParams,
     DatetimeSamplerParams,
@@ -32,6 +33,7 @@ from data_designer.engine.sampling_gen.data_sources.base import (
 )
 from data_designer.engine.sampling_gen.data_sources.errors import InvalidSamplerParamsError
 from data_designer.engine.sampling_gen.data_sources.sources import (
+    BernoulliMixtureSampler,
     BernoulliSampler,
     CategorySampler,
     DatetimeSampler,
@@ -479,3 +481,12 @@ def test_load_sampler():
 def test_load_sampler_invalid_type():
     with pytest.raises(ValueError):
         load_sampler("invalid_type")
+
+
+def test_bernoulli_mixture_sampler_is_reproducible_with_seed():
+    params = BernoulliMixtureSamplerParams(p=0.5, dist_name="norm", dist_params={"loc": 0.0, "scale": 1.0})
+
+    first = BernoulliMixtureSampler(params=params, random_state=42).sample(50)
+    second = BernoulliMixtureSampler(params=params, random_state=42).sample(50)
+
+    lazy.np.testing.assert_array_equal(first, second)
