@@ -1,0 +1,2 @@
+id,engine,check,target_rows,area_code,posture,type,input_in,phase,collected,remaining,pct_done
+CYB/DEF/SO-01.01,sgl,rubric,2,SO,Defensive,CLS,LOG,P1,2,0,100.0

@@ -283,9 +283,9 @@ class BernoulliSampler(TypeConversionMixin, ScipyStatsSampler[BernoulliSamplerPa
 @SamplerRegistry.register(SamplerType.BERNOULLI_MIXTURE)
 class BernoulliMixtureSampler(TypeConversionMixin, Sampler[BernoulliMixtureSamplerParams]):
     def sample(self, num_samples: int) -> NumpyArray1dT:
-        return lazy.scipy.stats.bernoulli(p=self.params.p).rvs(size=num_samples) * getattr(
+        return lazy.scipy.stats.bernoulli(p=self.params.p).rvs(size=num_samples, random_state=self.rng) * getattr(
             lazy.scipy.stats, self.params.dist_name
-        )(**self.params.dist_params).rvs(size=num_samples)
+        )(**self.params.dist_params).rvs(size=num_samples, random_state=self.rng)
 
     def _validate(self) -> None:
         _validate_scipy_distribution(self.params.dist_name, self.params.dist_params)

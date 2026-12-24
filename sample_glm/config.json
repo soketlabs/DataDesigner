@@ -1,0 +1,475 @@
+{
+  "columns": [
+    {
+      "name": "record_id",
+      "drop": false,
+      "column_type": "sampler",
+      "skip": null,
+      "propagate_skip": true,
+      "storage_encoding": null,
+      "sampler_type": "uuid",
+      "params": {
+        "prefix": "rec-",
+        "short_form": true,
+        "uppercase": false,
+        "sampler_type": "uuid"
+      },
+      "conditional_params": {},
+      "convert_to": null
+    },
+    {
+      "name": "difficulty",
+      "drop": false,
+      "column_type": "sampler",
+      "skip": null,
+      "propagate_skip": true,
+      "storage_encoding": null,
+      "sampler_type": "category",
+      "params": {
+        "values": [
+          "easy",
+          "medium",
+          "hard"
+        ],
+        "weights": [
+          0.3,
+          0.5,
+          0.2
+        ],
+        "sampler_type": "category"
+      },
+      "conditional_params": {},
+      "convert_to": null
+    },
+    {
+      "name": "domain",
+      "drop": false,
+      "column_type": "sampler",
+      "skip": null,
+      "propagate_skip": true,
+      "storage_encoding": null,
+      "sampler_type": "category",
+      "params": {
+        "values": [
+          "backend",
+          "data",
+          "devops"
+        ],
+        "weights": null,
+        "sampler_type": "category"
+      },
+      "conditional_params": {},
+      "convert_to": null
+    },
+    {
+      "name": "sub_domain",
+      "drop": false,
+      "column_type": "sampler",
+      "skip": null,
+      "propagate_skip": true,
+      "storage_encoding": null,
+      "sampler_type": "subcategory",
+      "params": {
+        "category": "domain",
+        "values": {
+          "backend": [
+            "APIs",
+            "auth",
+            "caching"
+          ],
+          "data": [
+            "ETL",
+            "analytics",
+            "validation"
+          ],
+          "devops": [
+            "CI/CD",
+            "monitoring",
+            "deployment"
+          ]
+        },
+        "sampler_type": "subcategory"
+      },
+      "conditional_params": {},
+      "convert_to": null
+    },
+    {
+      "name": "author",
+      "drop": false,
+      "column_type": "sampler",
+      "skip": null,
+      "propagate_skip": true,
+      "storage_encoding": null,
+      "sampler_type": "person_from_faker",
+      "params": {
+        "locale": "en_US",
+        "sex": null,
+        "city": null,
+        "age_range": [
+          18,
+          114
+        ],
+        "sampler_type": "person_from_faker"
+      },
+      "conditional_params": {},
+      "convert_to": null
+    },
+    {
+      "name": "years_experience",
+      "drop": false,
+      "column_type": "sampler",
+      "skip": null,
+      "propagate_skip": true,
+      "storage_encoding": null,
+      "sampler_type": "uniform",
+      "params": {
+        "low": 1.0,
+        "high": 15.0,
+        "decimal_places": 1,
+        "sampler_type": "uniform"
+      },
+      "conditional_params": {},
+      "convert_to": null
+    },
+    {
+      "name": "estimated_minutes",
+      "drop": false,
+      "column_type": "sampler",
+      "skip": null,
+      "propagate_skip": true,
+      "storage_encoding": null,
+      "sampler_type": "gaussian",
+      "params": {
+        "mean": 30.0,
+        "stddev": 8.0,
+        "decimal_places": 0,
+        "sampler_type": "gaussian"
+      },
+      "conditional_params": {},
+      "convert_to": null
+    },
+    {
+      "name": "bug_reports",
+      "drop": false,
+      "column_type": "sampler",
+      "skip": null,
+      "propagate_skip": true,
+      "storage_encoding": null,
+      "sampler_type": "poisson",
+      "params": {
+        "mean": 2.0,
+        "sampler_type": "poisson"
+      },
+      "conditional_params": {},
+      "convert_to": null
+    },
+    {
+      "name": "tests_passed",
+      "drop": false,
+      "column_type": "sampler",
+      "skip": null,
+      "propagate_skip": true,
+      "storage_encoding": null,
+      "sampler_type": "binomial",
+      "params": {
+        "n": 10,
+        "p": 0.8,
+        "sampler_type": "binomial"
+      },
+      "conditional_params": {},
+      "convert_to": null
+    },
+    {
+      "name": "is_production",
+      "drop": false,
+      "column_type": "sampler",
+      "skip": null,
+      "propagate_skip": true,
+      "storage_encoding": null,
+      "sampler_type": "bernoulli",
+      "params": {
+        "p": 0.4,
+        "sampler_type": "bernoulli"
+      },
+      "conditional_params": {},
+      "convert_to": null
+    },
+    {
+      "name": "latency_ms",
+      "drop": false,
+      "column_type": "sampler",
+      "skip": null,
+      "propagate_skip": true,
+      "storage_encoding": null,
+      "sampler_type": "bernoulli_mixture",
+      "params": {
+        "p": 0.7,
+        "dist_name": "expon",
+        "dist_params": {
+          "scale": 120
+        },
+        "sampler_type": "bernoulli_mixture"
+      },
+      "conditional_params": {},
+      "convert_to": null
+    },
+    {
+      "name": "lines_changed",
+      "drop": false,
+      "column_type": "sampler",
+      "skip": null,
+      "propagate_skip": true,
+      "storage_encoding": null,
+      "sampler_type": "scipy",
+      "params": {
+        "dist_name": "lognorm",
+        "dist_params": {
+          "s": 0.6,
+          "scale": 80
+        },
+        "decimal_places": 0,
+        "sampler_type": "scipy"
+      },
+      "conditional_params": {},
+      "convert_to": null
+    },
+    {
+      "name": "created_at",
+      "drop": false,
+      "column_type": "sampler",
+      "skip": null,
+      "propagate_skip": true,
+      "storage_encoding": null,
+      "sampler_type": "datetime",
+      "params": {
+        "start": "2026-01-01",
+        "end": "2026-12-01",
+        "unit": "D",
+        "sampler_type": "datetime"
+      },
+      "conditional_params": {},
+      "convert_to": null
+    },
+    {
+      "name": "review_delay",
+      "drop": false,
+      "column_type": "sampler",
+      "skip": null,
+      "propagate_skip": true,
+      "storage_encoding": null,
+      "sampler_type": "timedelta",
+      "params": {
+        "dt_min": 1,
+        "dt_max": 10,
+        "reference_column_name": "created_at",
+        "unit": "D",
+        "sampler_type": "timedelta"
+      },
+      "conditional_params": {},
+      "convert_to": null
+    },
+    {
+      "name": "author_name",
+      "drop": false,
+      "column_type": "expression",
+      "skip": null,
+      "propagate_skip": true,
+      "storage_encoding": null,
+      "expr": "{{ author.first_name }} {{ author.last_name }}",
+      "dtype": "str"
+    },
+    {
+      "name": "task_description",
+      "drop": false,
+      "column_type": "llm-text",
+      "skip": null,
+      "propagate_skip": true,
+      "storage_encoding": null,
+      "prompt": "Write a concise ({{ difficulty }}) programming task, 2-3 sentences, about '{{ seed_topic }}' in the {{ domain }}/{{ sub_domain }} area. Only output the task text.",
+      "model_alias": "glm",
+      "system_prompt": null,
+      "multi_modal_context": null,
+      "tool_alias": null,
+      "with_trace": "all_messages",
+      "extract_reasoning_content": true
+    },
+    {
+      "name": "solution_code",
+      "drop": false,
+      "column_type": "llm-code",
+      "skip": null,
+      "propagate_skip": true,
+      "storage_encoding": null,
+      "prompt": "Write a short, self-contained {{ seed_language_hint }} solution for this task:\n{{ task_description }}",
+      "model_alias": "glm",
+      "system_prompt": null,
+      "multi_modal_context": null,
+      "tool_alias": null,
+      "with_trace": "none",
+      "extract_reasoning_content": false,
+      "code_lang": "python"
+    },
+    {
+      "name": "task_metadata",
+      "drop": false,
+      "column_type": "llm-structured",
+      "skip": null,
+      "propagate_skip": true,
+      "storage_encoding": null,
+      "prompt": "Describe this task and solution.\nTask: {{ task_description }}\nCode:\n{{ solution_code }}",
+      "model_alias": "glm",
+      "system_prompt": null,
+      "multi_modal_context": null,
+      "tool_alias": null,
+      "with_trace": "none",
+      "extract_reasoning_content": false,
+      "output_format": {
+        "properties": {
+          "title": {
+            "description": "Short title for the task",
+            "title": "Title",
+            "type": "string"
+          },
+          "tags": {
+            "description": "3-5 keyword tags",
+            "items": {
+              "type": "string"
+            },
+            "title": "Tags",
+            "type": "array"
+          },
+          "complexity": {
+            "enum": [
+              "O(1)",
+              "O(log n)",
+              "O(n)",
+              "O(n log n)",
+              "O(n^2)",
+              "other"
+            ],
+            "title": "Complexity",
+            "type": "string"
+          },
+          "summary": {
+            "description": "One-sentence summary of the solution",
+            "title": "Summary",
+            "type": "string"
+          }
+        },
+        "required": [
+          "title",
+          "tags",
+          "complexity",
+          "summary"
+        ],
+        "title": "TaskMetadata",
+        "type": "object"
+      }
+    },
+    {
+      "name": "quality_judgement",
+      "drop": false,
+      "column_type": "llm-judge",
+      "skip": null,
+      "propagate_skip": true,
+      "storage_encoding": null,
+      "prompt": "Evaluate the solution.\nTask: {{ task_description }}\nCode:\n{{ solution_code }}",
+      "model_alias": "glm",
+      "system_prompt": null,
+      "multi_modal_context": null,
+      "tool_alias": null,
+      "with_trace": "none",
+      "extract_reasoning_content": false,
+      "scores": [
+        {
+          "name": "correctness",
+          "description": "Does the code correctly solve the task?",
+          "options": {
+            "1": "Wrong",
+            "2": "Partially correct",
+            "3": "Mostly correct",
+            "4": "Correct"
+          }
+        },
+        {
+          "name": "readability",
+          "description": "Is the code clean and readable?",
+          "options": {
+            "1": "Poor",
+            "2": "Fair",
+            "3": "Good",
+            "4": "Excellent"
+          }
+        }
+      ]
+    },
+    {
+      "name": "code_lint",
+      "drop": false,
+      "column_type": "validation",
+      "skip": null,
+      "propagate_skip": true,
+      "storage_encoding": null,
+      "target_columns": [
+        "solution_code"
+      ],
+      "validator_type": "code",
+      "validator_params": {
+        "validator_type": "code",
+        "code_lang": "python"
+      },
+      "batch_size": 10
+    },
+    {
+      "name": "code_compiles",
+      "drop": false,
+      "column_type": "validation",
+      "skip": null,
+      "propagate_skip": true,
+      "storage_encoding": null,
+      "target_columns": [
+        "solution_code"
+      ],
+      "validator_type": "local_callable",
+      "validator_params": {
+        "validator_type": "local_callable",
+        "validation_function": "compiles",
+        "output_schema": null
+      },
+      "batch_size": 10
+    },
+    {
+      "name": "code_stats",
+      "drop": false,
+      "column_type": "custom",
+      "skip": null,
+      "propagate_skip": true,
+      "storage_encoding": null,
+      "generator_function": "code_stats",
+      "generation_strategy": "cell_by_cell",
+      "generator_params": null
+    }
+  ],
+  "model_configs": [
+    {
+      "alias": "glm",
+      "model": "GLM-5.3",
+      "inference_parameters": {
+        "generation_type": "chat-completion",
+        "max_parallel_requests": 4,
+        "timeout": 600,
+        "extra_body": null,
+        "temperature": 0.8,
+        "top_p": 0.95,
+        "max_tokens": 4096
+      },
+      "provider": "cluster-glm",
+      "skip_health_check": false,
+      "api": "chat-completions"
+    }
+  ],
+  "tool_configs": [],
+  "constraints": null,
+  "profilers": null,
+  "processors": null
+}
