@@ -154,7 +154,49 @@ def _k8s_job(name: str, namespace: str = "default") -> dict[str, Any] | None:
         return None
 
 
-def collect(root: Path, synth_job: str) -> dict[str, Any]:
+def _fleet_snapshot(state_path: Path, workers_dir: Path) -> dict[str, Any] | None:
+    """Read the fleet observer's state + any heartbeating worker files. Read-only."""
+    if not state_path.is_file():
+        return None
+    try:
+        state = json.loads(state_path.read_text(encoding="utf-8"))
+    except (json.JSONDecodeError, OSError):
+        return None
+    workers: list[dict[str, Any]] = []
+    now = time.time()
+    if workers_dir.is_dir():
+        for wf in sorted(workers_dir.glob("*.json")):
+            try:
+                w = json.loads(wf.read_text(encoding="utf-8"))
+            except (json.JSONDecodeError, OSError):
+                continue
+            age = now - wf.stat().st_mtime
+            w["_heartbeat_age_s"] = round(age, 1)
+            w["_fresh"] = age < 60
+            workers.append(w)
+    cls = state.get("nodes_by_class", {}) or {}
+    streaks = state.get("streaks", {}) or {}
+    decision = state.get("decision", {}) or {}
+    return {
+        "tick_at": state.get("tick_at"),
+        "error": state.get("error"),
+        "counts": {k: len(v) for k, v in cls.items()},
+        "streaks_ready": sum(1 for s in streaks.values()
+                             if s.get("count", 0) >= state.get("config", {}).get("min_streak", 2)),
+        "streaks_top": sorted(
+            ({"node": n, **s} for n, s in streaks.items()),
+            key=lambda x: -x.get("count", 0),
+        )[:5],
+        "other_users_pending": state.get("other_users_pending", 0),
+        "held_nodes": state.get("held_nodes", []),
+        "deploy_ready_nodes": state.get("deploy_ready_nodes", []),
+        "decision": decision,
+        "workers": workers,
+    }
+
+
+def collect(root: Path, synth_job: str, fleet_state: Path | None = None,
+            fleet_workers: Path | None = None) -> dict[str, Any]:
     now = time.time()
     stages: list[dict[str, Any]] = []
     run_dirs = sorted(p for p in root.iterdir() if p.is_dir() and p.name != "logs") if root.is_dir() else []
@@ -201,7 +243,12 @@ def collect(root: Path, synth_job: str) -> dict[str, Any]:
             "updated": _iso(updated) if updated else None,
             "elapsed_s": elapsed, "eta_s": eta, "status": status,
         })
-    return {"generated_at": _iso(now), "host": os.uname().nodename, "root": str(root), "stages": stages}
+    fleet = _fleet_snapshot(
+        fleet_state or (REPO / "ext/out/fleet/fleet_state.json"),
+        fleet_workers or (REPO / "ext/out/fleet/workers"),
+    )
+    return {"generated_at": _iso(now), "host": os.uname().nodename, "root": str(root),
+            "stages": stages, "fleet": fleet}
 
 
 def render_console(snap: dict[str, Any]) -> str:
@@ -220,6 +267,22 @@ def render_console(snap: dict[str, Any]) -> str:
             eta = _fmt_dur(s.get("eta_s"))
         lines.append(f"{s['stage']:<14}{s['data_type'][:33]:<34}{dp:>12}{passc:>6}"
                      f"{s['status']:>9}{_fmt_dur(s.get('elapsed_s')):>9}{eta:>8}")
+    f = snap.get("fleet")
+    if f:
+        lines.append("-" * 96)
+        if f.get("error"):
+            lines.append(f"fleet: {f['error']}")
+        else:
+            c = f.get("counts", {})
+            d = f.get("decision", {}) or {}
+            lines.append(
+                f"fleet @ {f.get('tick_at','?')}  free={c.get('free',0)} mixed={c.get('mixed',0)} "
+                f"unusable={c.get('unusable',0)} held(us)={len(f.get('held_nodes',[]))} "
+                f"others_pending={f.get('other_users_pending',0)}  decision={d.get('action','?')}"
+            )
+            for w in f.get("workers", []):
+                lines.append(f"  worker {w.get('jobid','?')} {w.get('model','?')} -> "
+                             f"{w.get('url','?')}  heartbeat_age={w.get('_heartbeat_age_s','?')}s")
     return "\n".join(lines)
 
 
@@ -243,9 +306,47 @@ h1{{font-size:18px;margin:0 0 2px}}.sub{{color:var(--mut);font-size:12px;margin-
 .mono{{font-family:ui-monospace,Menlo,Consolas,monospace;font-size:12px}}.reasons{{font-size:11px;color:var(--mut);margin-top:6px}}
 </style></head><body>
 <h1>DataDesigner Run Monitor</h1><div class="sub">snapshot {generated_at} · host {host} · auto-refresh {refresh}s</div>
+<div id="fleet"></div>
 <div class="grid" id="g"></div>
 <script>
 const DATA = {data_json};
+(function(){{
+  const f = DATA.fleet; const host = document.getElementById('fleet');
+  if(!f){{ return; }}
+  const pill = (txt,cls)=>`<span class="badge s-${{cls}}">${{txt}}</span>`;
+  const c = f.counts||{{}}; const d = f.decision||{{}};
+  const act = d.action||'?';
+  const actCls = act==='ready_to_deploy'?'running':(act==='hold'?'idle':(act==='wait'?'idle':'failed'));
+  let h = `<div class="card" style="margin-bottom:12px">`;
+  h += `<div class="row"><span class="name">Slurm fleet (read-only)</span>${{pill(act,actCls)}}</div>`;
+  if(f.error){{ h += `<div class="type">${{f.error}}</div>`; }}
+  else{{
+    h += `<div class="type">tick ${{f.tick_at||'?'}} · ${{d.reason||''}}</div>`;
+    h += `<div class="row"><span class="k">free / mixed / unusable</span><span class="mono">${{c.free||0}} / ${{c.mixed||0}} / ${{c.unusable||0}}</span></div>`;
+    h += `<div class="row"><span class="k">held by us / others pending</span><span class="mono">${{(f.held_nodes||[]).length}} / ${{f.other_users_pending||0}}</span></div>`;
+    h += `<div class="row"><span class="k">ready nodes</span><span class="mono">${{(f.deploy_ready_nodes||[]).join(', ')||'-'}}</span></div>`;
+    if(d.run_this_yourself) h += `<div class="reasons mono">YOU RUN: ${{d.run_this_yourself}}</div>`;
+    const top = f.streaks_top||[];
+    if(top.length){{
+      h += `<div class="reasons">streaks: `+top.map(s=>`${{s.node}}=${{s.count}}`).join(' · ')+`</div>`;
+    }}
+  }}
+  h += `</div>`;
+  const ws = f.workers||[];
+  if(ws.length){{
+    h += `<div class="grid" style="margin-bottom:12px">`;
+    for(const w of ws){{
+      const st = w._fresh?'running':'failed';
+      h += `<div class="card"><div class="row"><span class="name">worker ${{w.jobid||'?'}}</span>${{pill(w._fresh?'fresh':'stale',st)}}</div>`;
+      h += `<div class="type">${{w.model||'?'}} · heartbeat ${{w._heartbeat_age_s}}s ago</div>`;
+      h += `<div class="row"><span class="k">endpoint</span><span class="mono">${{w.url||'-'}}</span></div>`;
+      h += `<div class="row"><span class="k">host / ctx</span><span class="mono">${{w.host||'-'}} / ${{w.ctx||'-'}}</span></div>`;
+      h += `</div>`;
+    }}
+    h += `</div>`;
+  }}
+  host.innerHTML = h;
+}})();
 const dur=s=>{{if(s==null)return'-';s=Math.round(s);const h=~~(s/3600),m=~~(s%3600/60),x=s%60;return h?`${{h}}h${{m}}m`:(m?`${{m}}m${{x}}s`:`${{x}}s`)}};
 const g=document.getElementById('g');
 for(const s of DATA.stages){{
@@ -290,12 +391,18 @@ def main() -> None:
     ap.add_argument("--out", default=None, help="where to write status.json + dashboard.html (default: --root)")
     ap.add_argument("--synth-job", default="dd-stage6-synth", help="k8s Job name for the synth stage")
     ap.add_argument("--watch", type=int, default=0, help="refresh every N seconds (0 = one shot)")
+    ap.add_argument("--fleet-state", default=str(REPO / "ext/out/fleet/fleet_state.json"),
+                    help="path to the fleet observer's state snapshot (read-only)")
+    ap.add_argument("--fleet-workers", default=str(REPO / "ext/out/fleet/workers"),
+                    help="directory of heartbeating worker json files")
     args = ap.parse_args()
     root = Path(args.root)
     out = Path(args.out) if args.out else root
     refresh = args.watch or 30
     while True:
-        snap = collect(root, args.synth_job)
+        snap = collect(root, args.synth_job,
+                       fleet_state=Path(args.fleet_state),
+                       fleet_workers=Path(args.fleet_workers))
         write_outputs(snap, out, refresh)
         print("\033[2J\033[H" if args.watch else "", end="")
         print(render_console(snap))
