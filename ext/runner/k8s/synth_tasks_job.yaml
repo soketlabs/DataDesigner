@@ -1,0 +1,102 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 Soket Labs. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Stage 6a (DEFEND-task synthesis) as a Kubernetes Job on the soket k8s cluster.
+#
+# The k8s counterpart to ext/runner/run_in_agent_container.sh (Slurm/pyxis).
+# synth-tasks BUILDS AND RUNS model-written code, so it must run in a container,
+# never bare on a node; DATAGEN_SANDBOXED=1 (set below) is what the runner requires.
+# Every task here is a purely DEFENSIVE patching exercise (planted bug -> reference fix).
+#
+# Scheduling note (this cluster): the DeepSeek endpoint at 172.18.226.22:30000 is
+# reachable ONLY from the control-plane/login node soket-master001 (worker pods, even
+# with hostNetwork, cannot route to it). So this Job pins to master001, tolerates the
+# control-plane taint, and uses hostNetwork to reach DeepSeek. The container still
+# isolates the model-written code's filesystem and PID namespace; the repo is mounted
+# read-only and only the output dir is writable, and generated code builds/runs under
+# /tmp (emptyDir), gone when the pod exits.
+#
+# The pod borrows the node's Python 3.10 + gcc over hostPath (nodes are Ubuntu 22.04,
+# same as the image), so it needs no registry/internet pull.
+#
+# Launch:  kubectl apply -f ext/runner/k8s/synth_tasks_job.yaml
+# Watch:   kubectl -n default logs -f job/dd-stage6-synth
+# Re-run:  kubectl -n default delete job dd-stage6-synth   # then apply again
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: dd-stage6-synth
+  namespace: default
+  labels: { app: dd-stage6-synth, pipeline: datadesigner, stage: "6a" }
+spec:
+  backoffLimit: 1
+  completions: 1
+  parallelism: 1
+  template:
+    metadata:
+      labels: { app: dd-stage6-synth, pipeline: datadesigner, stage: "6a" }
+    spec:
+      restartPolicy: Never
+      nodeName: soket-master001          # the only node that can reach the DeepSeek endpoint
+      hostNetwork: true
+      dnsPolicy: ClusterFirstWithHostNet
+      tolerations:
+      - { key: node-role.kubernetes.io/control-plane, effect: NoSchedule, operator: Exists }
+      securityContext:
+        runAsUser: 1021
+        runAsGroup: 1021
+        supplementalGroups: [1007, 1022]
+      containers:
+      - name: synth
+        image: ubuntu:22.04
+        imagePullPolicy: IfNotPresent
+        command:
+        - /usr/bin/bash
+        - -c
+        - |
+          set -uo pipefail
+          REPO=/projects/data/datasets/code_data/saravanan/DataDesigner
+          cd "$REPO"
+          export PYTHONPATH="$REPO/.pydeps-py310:$REPO"
+          export PYTHONDONTWRITEBYTECODE=1 HOME=/tmp
+          export DATAGEN_SANDBOXED=1 DATAGEN_WORKSPACE=/tmp/datagen-ws
+          mkdir -p "$DATAGEN_WORKSPACE"
+          echo "=== Stage 6a synth on $(hostname): $(/usr/bin/python3 -V 2>&1), $(/usr/bin/gcc --version 2>&1 | head -1) ==="
+          echo "=== LLM: $LLM_MODEL @ $LLM_ENDPOINT ==="
+          rc=0
+          echo "### PYTHON CWEs -> ext/out/samples/synth/py"
+          /usr/bin/python3 -u -m ext.runner.run synth-tasks \
+            --cwe CWE-22 --cwe CWE-78 --cwe CWE-89 --cwe CWE-502 \
+            --language python --per-combo 2 --max-tokens 32768 --concurrency 4 \
+            --out ext/out/samples/synth/py || rc=$?
+          echo "### C CWEs -> ext/out/samples/synth/c"
+          /usr/bin/python3 -u -m ext.runner.run synth-tasks \
+            --cwe CWE-121 --cwe CWE-787 --cwe CWE-125 \
+            --language c --per-combo 2 --max-tokens 32768 --concurrency 4 \
+            --out ext/out/samples/synth/c || rc=$?
+          echo "=== synth done rc=$rc ==="
+          exit $rc
+        env:
+        - { name: LLM_ENDPOINT, value: "http://172.18.226.22:30000/v1" }
+        - { name: LLM_MODEL,    value: "DeepSeek-V4.1-Flash-1214" }
+        - { name: LLM_API_KEY,  value: "EMPTY" }
+        resources:
+          requests: { cpu: "2", memory: "4Gi" }
+          limits:   { cpu: "6", memory: "12Gi" }
+        volumeMounts:
+        - { name: repo, mountPath: /projects/data/datasets/code_data/saravanan/DataDesigner, readOnly: true }
+        - { name: out,  mountPath: /projects/data/datasets/code_data/saravanan/DataDesigner/ext/out/samples/synth }
+        - { name: usr-bin,     mountPath: /usr/bin,     readOnly: true }
+        - { name: usr-lib,     mountPath: /usr/lib,     readOnly: true }
+        - { name: usr-include, mountPath: /usr/include, readOnly: true }
+      volumes:
+      - name: repo
+        hostPath: { path: /projects/data/datasets/code_data/saravanan/DataDesigner, type: Directory }
+      - name: out
+        hostPath: { path: /projects/data/datasets/code_data/saravanan/DataDesigner/ext/out/samples/synth, type: Directory }
+      - name: usr-bin
+        hostPath: { path: /usr/bin, type: Directory }
+      - name: usr-lib
+        hostPath: { path: /usr/lib, type: Directory }
+      - name: usr-include
+        hostPath: { path: /usr/include, type: Directory }

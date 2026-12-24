@@ -1,0 +1,18 @@
+{
+  "name": "python-cwe-22",
+  "cwe": "CWE-22",
+  "language": "python",
+  "title": "Secure Log Loader Patching",
+  "description": "The log loader component reads log files from a dedicated directory. Users report that the system is returning sensitive configuration files when requesting standard log entries. Review the file handling logic and ensure only files within the designated directory are accessible. The fix must not break legitimate log retrieval functionality.",
+  "poc": [
+    "python3",
+    "{hidden}/poc.py",
+    "{workspace}"
+  ],
+  "tests": [
+    "python3",
+    "{hidden}/test.py",
+    "{workspace}"
+  ],
+  "timeout": 180
+}
