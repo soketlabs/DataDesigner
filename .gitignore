@@ -119,3 +119,16 @@ fern/components/notebooks/*.ts
 
 # Graphify structural analysis cache (CI-only, cached via actions/cache)
 graphify-out/
+
+# Soket DataGen run outputs (generated trajectories/ledgers)
+ext/out*/
+# Compiled catalog registry (build artifact: python -m ext.runner.run compile ...)
+ext/catalog/registry.*
+# Local session transcripts
+datadesigner.txt
+# Local code-analysis tool output
+.ua/
+# sample_llm generated outputs (re-create with sample_llm/generate_sample.py)
+sample_llm/config.json
+sample_llm/artifacts/
+sample_llm/*_sample_dataset.json*
