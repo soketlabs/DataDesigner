@@ -1,0 +1,16 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 Soket Labs. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Default-deny ALL ingress and egress for every pod in dd-attack-lab. This is the
+# floor: nothing talks to anything until an explicit allow policy opens a path.
+# Enforced by Calico (this cluster's CNI). No egress here means no cluster, no
+# internet, and no DNS -- the sealed starting point.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: default-deny-all
+  namespace: dd-attack-lab
+spec:
+  podSelector: {}            # every pod
+  policyTypes: [Ingress, Egress]
+  # no ingress/egress rules => deny all

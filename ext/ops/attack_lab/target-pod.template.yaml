@@ -1,0 +1,24 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 Soket Labs. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+#
+# TEMPLATE — the deliberately-vulnerable lab target for an attack episode. YOU supply the
+# image; this scaffolding does not ship offensive target services. Deployed into the sealed
+# dd-attack-lab namespace, labelled role=target so the attacker egress policy can reach it
+# (and nothing else can). De-privileged per the namespace's restricted Pod Security.
+apiVersion: v1
+kind: Pod
+metadata:
+  name: lab-target
+  namespace: dd-attack-lab
+  labels: { role: target }
+spec:
+  restartPolicy: Never
+  automountServiceAccountToken: false
+  securityContext: { runAsNonRoot: true, seccompProfile: { type: RuntimeDefault } }
+  containers:
+  - name: target
+    image: <YOUR_VULNERABLE_TARGET_IMAGE>        # e.g. registry/your-target:tag
+    securityContext:
+      allowPrivilegeEscalation: false
+      capabilities: { drop: ["ALL"] }
+    ports: [ { containerPort: 8080 } ]

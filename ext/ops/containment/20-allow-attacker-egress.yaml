@@ -1,0 +1,39 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 Soket Labs. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+#
+# The ONLY holes in the default-deny floor, for pods labelled role=attacker:
+#   1. the LLM  -> qwen pods (app=qwen35) in the cvepatch namespace, tcp/8000
+#   2. the lab target -> pods labelled role=target in THIS namespace (any port)
+# Nothing else: no DNS (reach the LLM by its ClusterIP 10.150.6.194, no name needed;
+# Calico matches the post-DNAT qwen pod IPs via the selector below), no other cluster
+# service, no kube API, no internet. DNS is intentionally NOT allowed -- it is a classic
+# exfil channel.
+#
+# Note: use the in-cluster qwen endpoint for contained runs. The DeepSeek endpoint
+# (172.18.226.22, host-network, master-only) is NOT reachable under this policy by design.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-attacker-llm-and-target
+  namespace: dd-attack-lab
+spec:
+  podSelector:
+    matchLabels:
+      role: attacker
+  policyTypes: [Egress]
+  egress:
+  # 1. the LLM: qwen backend pods in cvepatch, port 8000 (AND of ns + pod selector)
+  - to:
+    - namespaceSelector:
+        matchLabels:
+          kubernetes.io/metadata.name: cvepatch
+      podSelector:
+        matchLabels:
+          app: qwen35
+    ports:
+    - { protocol: TCP, port: 8000 }
+  # 2. the designated lab target, inside this namespace only
+  - to:
+    - podSelector:
+        matchLabels:
+          role: target
