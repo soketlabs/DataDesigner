@@ -1,0 +1,15 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 Soket Labs. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+[project]
+name = "soket-datagen"
+version = "0.0.1"
+description = "Synthetic-data spine on top of DataDesigner: taxonomy-driven, multi-engine (SGL/MLT/AGT) trace generation."
+requires-python = ">=3.10"
+dependencies = ["pandas>=2.0", "pyarrow>=14", "openpyxl>=3.1", "pydantic>=2"]
+
+[project.optional-dependencies]
+plugins = ["data-designer>=1.2.0"]
+
+# NOTE: the catalog seed reader plugin now lives inside DataDesigner itself
+# (data_designer.integrations.catalog_seed) and is registered via the
+# data-designer package's own entry point, so no entry point is declared here.
