@@ -300,6 +300,18 @@ def test_bad_network_or_preset_is_rejected_at_load():
             BenchmarkEnv("badpreset", tasks_root=root)
 
 
+def test_task_id_must_name_a_bundle_under_the_root():
+    with tempfile.TemporaryDirectory() as d:
+        root = Path(d) / "tasks"
+        root.mkdir()
+        _tiny_bundle(Path(d), "outside", {"verify": {"primitive": "exit_code", "cmd": ["true"]}})
+        for task in ("../outside", "x/../../outside", str(Path(d) / "outside"), "..", ".hidden", ""):
+            with pytest.raises(ValueError, match="invalid bench task id"):
+                BenchmarkEnv(task, tasks_root=root)
+        with pytest.raises(ValueError, match="invalid bench task id"):
+            CodegenEnv("../outside", tasks_root=root)
+
+
 # --------------------------------------------------------------- live execute + interactive service
 class ExecPolicy(Policy):
     """Drives the environment through env.execute, turn by turn (no native tools)."""

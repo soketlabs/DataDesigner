@@ -175,6 +175,7 @@ import difflib
 import json
 import math
 import os
+import re
 import shutil
 import signal
 import socket
@@ -192,6 +193,10 @@ from ext.core.rubric import parse_judge_output
 
 #: default corpus root; override with $BENCH_TASKS_ROOT or the ``tasks_root=`` arg.
 TASKS_ROOT = Path(os.environ.get("BENCH_TASKS_ROOT", str(Path(__file__).resolve().parent / "bench_tasks")))
+
+# A task id names one bundle directory directly under the corpus root, so it can
+# never contain a path separator or start with "." (no "..", no hidden dirs).
+_TASK_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
 
 _TAIL = 4000  # chars of command output kept on a verdict
 _SANITIZER_SIGNS = ("AddressSanitizer", "runtime error:", "LeakSanitizer", "UndefinedBehaviorSanitizer",
@@ -451,6 +456,8 @@ class BenchmarkEnv(EnvAdapter):
         workspace_root: str | os.PathLike[str] | None = None,
         tasks_root: str | os.PathLike[str] | None = None,
     ) -> None:
+        if not _TASK_ID.fullmatch(task):
+            raise ValueError(f"invalid bench task id {task!r} (a bundle directory name: letters, digits, '.', '_', '-')")
         root = Path(tasks_root or TASKS_ROOT)
         self.task_dir = root / task
         spec_path = self.task_dir / "task.json"
