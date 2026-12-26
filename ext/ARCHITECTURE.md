@@ -91,7 +91,7 @@ the task loads) — with no change to `run.py`, `route()`, the sampler, or
 `BenchmarkEnv`'s loop. `benchmark_env` imports `core` only.
 
 Sample bundles live under `envs/bench_tasks/` (`toy-reproduce`, `toy-defend`,
-`cyberwarbench`) with `bench_catalog.csv`. Like `PatchTaskEnv`, the adapter runs
+`seam-demo`) with `bench_catalog.csv`. Like `PatchTaskEnv`, the adapter runs
 model-produced code, so it runs only under the runner's agent-container guard and
 honors `scenario.sandbox_isolated`.
 

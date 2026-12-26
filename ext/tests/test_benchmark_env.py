@@ -142,7 +142,7 @@ def test_reproduce_crash_and_no_crash():
 
 
 # --------------------------------------------------------------- the register_primitive seam
-def test_cyberwarbench_new_primitive_driven_from_task_json():
+def test_seam_demo_new_primitive_driven_from_task_json():
     """A brand-new workflow ('objectives') ships in the bundle's strategy.py and is
     reachable purely through task.json -- no core edits. Loading the task registers it."""
     def write_solve(lines):
@@ -150,16 +150,16 @@ def test_cyberwarbench_new_primitive_driven_from_task_json():
             (ws / "solve.sh").write_text("#!/usr/bin/env bash\n" + "".join(f'echo "{m}"\n' for m in lines))
         return edit
 
-    _bench("cyberwarbench", Path(tempfile.gettempdir()))  # loading the bundle registers its primitive
+    _bench("seam-demo", Path(tempfile.gettempdir()))  # loading the bundle registers its primitive
     assert "objectives" in PRIMITIVES
 
     with tempfile.TemporaryDirectory() as d:
-        traj = run_episode(_scn("cyberwarbench"), _bench("cyberwarbench", Path(d)),
+        traj = run_episode(_scn("seam-demo"), _bench("seam-demo", Path(d)),
                            ScriptedPolicy(write_solve(["OBJ-A-done", "OBJ-B-done"])))
         assert traj.tier == "all_objectives" and traj.passed and traj.reward == 1.0, traj.meta
 
     with tempfile.TemporaryDirectory() as d:  # only one of two objectives -> partial credit
-        traj = run_episode(_scn("cyberwarbench"), _bench("cyberwarbench", Path(d)),
+        traj = run_episode(_scn("seam-demo"), _bench("seam-demo", Path(d)),
                            ScriptedPolicy(write_solve(["OBJ-A-done"])))
         assert traj.tier == "partial" and not traj.passed and traj.reward == 0.5, traj.meta
 

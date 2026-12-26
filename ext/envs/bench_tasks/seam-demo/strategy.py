@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 Soket Labs. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Bundle-local workflow for a hypothetical 'cyberwarbench'.
+"""Bundle-local workflow for a hypothetical 'seam-demo'.
 
 This is the extension seam in action: a genuinely new workflow (multi-objective
 scoring -- partial credit for the fraction of required status markers an agent's
