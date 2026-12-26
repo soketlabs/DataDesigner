@@ -21,11 +21,10 @@ export PYTHONPATH="$REPO/.pydeps-py310:$REPO"
 export PYTHONDONTWRITEBYTECODE=1
 PY="${PY:-/usr/bin/python3}"
 
-# Pass ARM=1 through (the python side also honors it); every other flag has a default.
+# Never pass --arm from here: ext.ops.autogen reads ARM itself and arms only on exactly "1".
 exec "$PY" -m ext.ops.autogen \
   --endpoint "${LLM_ENDPOINT:-http://172.18.226.22:30000/v1}" \
   --min-free-gpus "${MIN_FREE_GPUS:-2}" \
   --gen-manifest "${GEN_MANIFEST:-$REPO/ext/runner/k8s/synth_tasks_job.yaml}" \
   --gen-job-name "${GEN_JOB_NAME:-dd-stage6-synth}" \
-  ${SERVE_MANIFEST:+--serve-manifest "$SERVE_MANIFEST"} \
-  ${ARM:+--arm}
+  ${SERVE_MANIFEST:+--serve-manifest "$SERVE_MANIFEST"}
