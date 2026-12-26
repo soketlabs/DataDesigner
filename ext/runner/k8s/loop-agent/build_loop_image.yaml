@@ -1,0 +1,32 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 Soket Labs. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Build + push the loop-agent OCI image with kaniko (no Docker daemon needed).
+#
+# REQUIRES a PUSHABLE registry and a builder image kaniko can pull. This cluster has
+# neither today: its only registry (cvepatch-registry-cache) is a pull-through cache of
+# mirror.gcr.io (rejects custom pushes), and containerd won't pull kaniko from that cache's
+# ClusterIP (HTTP vs HTTPS). So on THIS cluster, use loop_agent_runner_job.yaml instead
+# (it mounts the loop binary into a cache-pullable ubuntu:22.04 — validated: loop 0.5.0 runs).
+# Keep this manifest for a cluster that DOES have a registry: set REGISTRY below.
+apiVersion: batch/v1
+kind: Job
+metadata: { name: dd-loop-build, namespace: default }
+spec:
+  backoffLimit: 0
+  template:
+    spec:
+      restartPolicy: Never
+      securityContext: { runAsUser: 1021, runAsGroup: 1021, fsGroup: 1007 }
+      containers:
+      - name: kaniko
+        image: gcr.io/kaniko-project/executor:latest     # must be pullable (mirror/registry)
+        args:
+        - --dockerfile=/ctx/Dockerfile
+        - --context=dir:///ctx
+        - --destination=REGISTRY/loop-agent:latest        # <-- set a pushable registry
+        # context dir must contain this Dockerfile AND the `loop` binary (see README).
+        volumeMounts: [ { name: ctx, mountPath: /ctx } ]
+      volumes:
+      - name: ctx
+        hostPath: { path: /projects/data/datasets/code_data/saravanan/DataDesigner/ext/out/loop-build, type: Directory }

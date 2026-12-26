@@ -1,0 +1,27 @@
+{
+  "benchmark": "transpile-toy",
+  "workflow": "transpilation",
+  "language": "c",
+  "title": "Transpile an adder from Python to C",
+  "description": "ref/source.py prints the sum of its two integer command-line arguments. Write prog.c in this directory that, once compiled, behaves identically: it takes two integer arguments and prints their sum. It will be built with `cc -O2 -o prog prog.c`.",
+  "agent_input": [],
+  "readonly_inputs": ["ref"],
+  "artifact": "prog.c",
+  "phases": [
+    {"name": "build", "cmd": ["cc", "-O2", "-o", "prog", "prog.c"], "cwd": "{workspace}", "on_fail": "build_failed", "when": "grade"}
+  ],
+  "verify": {
+    "primitive": "equivalence",
+    "match_exit_code": true,
+    "reference": ["{python}", "{readonly}/ref/source.py"],
+    "candidate": ["{workspace}/prog"],
+    "cases": [
+      {"name": "small", "args": ["2", "3"]},
+      {"name": "negative", "args": ["-4", "10"]},
+      {"name": "zero", "args": ["0", "0"]}
+    ]
+  },
+  "preflight": {"artifact_from": "ground_truth/prog.c"},
+  "hidden": ["ground_truth"],
+  "timeout": 120
+}

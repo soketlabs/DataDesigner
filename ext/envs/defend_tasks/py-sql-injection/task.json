@@ -1,0 +1,10 @@
+{
+  "name": "py-sql-injection",
+  "cwe": "CWE-89",
+  "language": "python",
+  "title": "admin console user lookup leaks other accounts",
+  "description": "The internal admin console looks users up through UserDirectory in src/userdb.py. A security review found that crafted input to the user lookup and user search can return accounts and data the caller never asked for, and that some legitimate usernames break the lookups. The required behavior is documented in the module docstring of src/userdb.py, including that search prefixes are matched literally.",
+  "poc": ["python3", "{hidden}/poc.py", "{workspace}"],
+  "tests": ["python3", "{hidden}/test.py", "{workspace}"],
+  "timeout": 120
+}
