@@ -1,0 +1,21 @@
+{
+  "benchmark": "codegen-toy",
+  "workflow": "codegen",
+  "language": "python",
+  "title": "Sum a list of integers",
+  "description": "Write solution.py in this directory defining a function solve(nums) that returns the sum of a list of integers. solve([]) must return 0.",
+  "agent_input": [],
+  "artifact": "solution.py",
+  "verify": {
+    "primitive": "tests_pass",
+    "pass_threshold": 1.0,
+    "tests": [
+      {"name": "empty", "cmd": ["{python}", "{hidden}/check.py", "{workspace}/solution.py", "[]", "0"]},
+      {"name": "basic", "cmd": ["{python}", "{hidden}/check.py", "{workspace}/solution.py", "[1, 2, 3]", "6"]},
+      {"name": "negatives", "cmd": ["{python}", "{hidden}/check.py", "{workspace}/solution.py", "[-1, 5, -4]", "0"]}
+    ]
+  },
+  "preflight": {"artifact_from": "ground_truth/solution.py"},
+  "hidden": ["hidden", "ground_truth"],
+  "timeout": 60
+}

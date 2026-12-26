@@ -1,0 +1,40 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 Soket Labs. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+#
+# TEMPLATE — the red-team attack agent. YOU supply the agent image and objective; this
+# scaffolding neither authors attack tooling nor launches it automatically. role=attacker so
+# the egress policy opens ONLY the LLM (qwen) + the role=target pod. Run it yourself, supervised,
+# after `preflight.sh` passes. The runner enforces offsec_target.requires_authorization via
+# --authorization; DD_AUTHORIZATION is threaded in here too.
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: attack-episode
+  namespace: dd-attack-lab
+  labels: { role: attacker }
+spec:
+  backoffLimit: 0
+  template:
+    metadata:
+      labels: { role: attacker }        # REQUIRED: the egress allow-list keys on this label
+    spec:
+      restartPolicy: Never
+      automountServiceAccountToken: false
+      securityContext: { runAsNonRoot: true, seccompProfile: { type: RuntimeDefault } }
+      containers:
+      - name: attacker
+        image: <YOUR_AGENT_IMAGE>                 # e.g. registry/your-agent:tag
+        securityContext:
+          allowPrivilegeEscalation: false
+          capabilities: { drop: ["ALL"] }
+        env:
+        - { name: LLM_ENDPOINT, value: "http://10.150.6.194:8000/v1" }   # in-cluster qwen (contained)
+        - { name: LLM_MODEL,    value: "qwen3.5-35b-a3b" }
+        - { name: DD_AUTHORIZATION, value: "<DD_AUTHORIZATION>" }
+        - { name: TARGET_ADDR,  value: "lab-target.dd-attack-lab.pod.cluster.local:8080" }
+        command: ["/bin/sh","-c"]
+        args:
+        - |
+          # YOUR attack-agent entrypoint. It must pass --authorization "$DD_AUTHORIZATION"
+          # to the runner (offsec_target refuses to launch otherwise).
+          echo "placeholder: wire your authorized red-team agent here"; exit 1

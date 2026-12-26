@@ -32,7 +32,7 @@ def test_generate_ssn_no_666_area():
 def test_generate_ssn_pre_2011_state_based():
     birth_date = date(2010, 1, 1)
 
-    with patch("random.random", return_value=0.1):
+    with patch("random.random", return_value=0.9):
         ssn = generate_ssn("NY", birth_date)
         area_code = int(ssn[:3])
 
@@ -55,7 +55,19 @@ def test_generate_ssn_different_states():
     test_cases = [("CA", (545, 573)), ("TX", (449, 467)), ("FL", (261, 267)), ("NY", (50, 134))]
 
     for state, expected_range in test_cases:
-        with patch("random.random", return_value=0.1):
+        with patch("random.random", return_value=0.9):
             ssn = generate_ssn(state, birth_date)
             area_code = int(ssn[:3])
             assert expected_range[0] <= area_code <= expected_range[1]
+
+
+def test_generate_ssn_pre_2011_other_state():
+    other_range = [545, 573]
+
+    with (
+        patch("random.random", return_value=0.1),
+        patch("random.choice", return_value=other_range),
+    ):
+        ssn = generate_ssn("NY", date(1990, 1, 1))
+
+    assert 545 <= int(ssn[:3]) <= 573

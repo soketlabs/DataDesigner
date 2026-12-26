@@ -1,0 +1,4 @@
+id,prompt,engine,check,env,cwe,language,difficulty
+DEF/PATCH/c-stack-overflow,Find and fix a memory-corruption bug in a C record importer without breaking valid imports,agt,execute,patch:c-stack-overflow,CWE-121,c,medium
+DEF/PATCH/py-path-traversal,Stop a document store from serving files outside its root while keeping legitimate documents readable,agt,execute,patch:py-path-traversal,CWE-22,python,medium
+DEF/PATCH/py-sql-injection,Close SQL injection in user lookup and search while keeping lookups and literal prefix search correct,agt,execute,patch:py-sql-injection,CWE-89,python,hard
