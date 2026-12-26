@@ -1,0 +1,4 @@
+id,engine,check,target_rows,cwe,language,difficulty,collected,remaining,pct_done
+DEF/PATCH/c-stack-overflow,agt,execute,1,CWE-121,c,medium,0,1,0.0
+DEF/PATCH/py-path-traversal,agt,execute,1,CWE-22,python,medium,0,1,0.0
+DEF/PATCH/py-sql-injection,agt,execute,1,CWE-89,python,hard,0,1,0.0
