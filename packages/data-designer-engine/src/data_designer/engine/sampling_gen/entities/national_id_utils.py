@@ -72,9 +72,11 @@ def generate_ssn(state: str, birth_date: date) -> str:
     """
     Generate a synthetic SSN based on state and birth date.
 
-    The first three digits are derived from the state the person lives in,
-    if born after June 25, 2011, with an 80% chance. Otherwise, the first
-    three digits are randomly chosen from the possible codes.
+    For people born before June 25, 2011 (when SSN randomization began), the
+    first three digits come from the area range of the state the person lives
+    in, except for a 30% chance of using a random other state's range (the
+    person may have been born elsewhere). For later birth dates, the first
+    three digits are drawn from the full range of possible codes.
 
     Args:
         state (str): Two-letter state code (e.g., "NY", "CA")
@@ -88,7 +90,8 @@ def generate_ssn(state: str, birth_date: date) -> str:
         if random.random() < 0.3:
             # Maybe born in a different state
             area_range = random.choice(list(STATE_TO_AREA_SSN.values()))
-        area_range = STATE_TO_AREA_SSN.get(state, [1, 899])
+        else:
+            area_range = STATE_TO_AREA_SSN.get(state, [1, 899])
     else:
         area_range = [1, 899]
     area = 666
